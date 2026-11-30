@@ -1,0 +1,190 @@
+---
+name: github-fork-autosync
+description: 在 GitHub 上把一个别人的仓库完整克隆到自己账号下（优先 fork，失败则 import），并配置每天自动与上游同步、把 Release 安装包也搬到自己的仓库，做到原作者删库也能独立使用。适用于"帮我把某个 GitHub 仓库复制/克隆/镜像到我的账号并保持更新"这类请求。
+---
+
+# GitHub 仓库克隆/分叉 + 自动同步
+
+目标只有一个：**把上游仓库变成请求者账号下的一等公民仓库，此后自动跟随上游更新，且上游消失后仍可用。**
+
+三条必须同时满足才算完成：仓库存在且归属正确、自动同步工作流已跑通、Release 附件已落到自己仓库。缺一条都不算做完。
+
+## 1. When to fork, when to import / 适用场景与判断
+
+| 情形 | 选择 |
+| --- | --- |
+| 上游是公开仓库，能点 Fork | **路线 A：Fork**（保留 fork 关系，可与上游双向追溯） |
+| Fork 按钮不可用、被禁用，或上游是模板/组织限制 fork | **路线 B：Import** |
+| 只想要一次性快照，不需要同步 | 直接 Download ZIP 或 `git clone`，不属于本技能范围 |
+| 目标是私有仓库 | 先 Import 或 Fork，再按第 8 节说明处理私有性限制 |
+| 需要多个分支长期同步 | 仍走 Fork，但第 5 节的脚本需扩展（默认只同步 main） |
+
+判断口诀：**能 fork 就 fork。** Fork 的唯一代价是拿不到 tag 和 Release，而这个问题无论 fork 还是 import 都要手动补，所以 fork 的代价实际上为零。
+
+## 2. Preflight checks / 前置检查
+
+按顺序确认，任一项不满足先解决再继续：
+
+1. **是否已登录**：浏览器里打开 https://github.com ，右上角出现头像即为已登录；否则先登录（需账号 + 邮箱验证）。
+2. **目标仓库是否已存在**：打开 `https://github.com/<自己的用户名>/<仓库名>`，返回 404 才说明还没建过。已存在（200）时不要重 fork，先确认它是不是 fork 自同一上游，否则会得到两个互不相干的副本。
+3. **上游是否可访问**：打开上游仓库地址；若 404 说明已被删或转私有，本技能无法执行，需请求者提供其他来源。
+4. **本地是否装了 git / gh CLI**（决定走命令行还是纯浏览器）：
+   - `git --version` 和 `gh --version` 都成功，且 `gh auth status` 显示已登录 → 走最快路径。
+   - 只有浏览器 → 走全 UI 路径，全程不需要本地环境。
+5. **gh CLI 最快路径**（已登录时首选）：
+   ```
+   gh repo fork <上游OWNER>/<上游REPO> --clone=false
+   ```
+   `--clone=false` 是不落本地盘的关键；不加会把仓库克隆到当前目录。
+   Fork 完成后仍需做第 5、6 节，fork 本身不含自动同步和附件。
+
+## 3. Route A: Fork (recommended) / 路线 A：Fork
+
+1. 打开上游仓库页 `https://github.com/<OWNER>/<REPO>`。
+2. 页面右上角、Stars 与 Watch 按钮同一行的最右侧是 **Fork** 按钮（按钮上带 fork 数量）。点击。
+3. 进入 "Create a new fork" 页：
+   - **Owner** 选自己的账号（默认已是自己）。
+   - **Repository name** 一般保持不变，除非名字已被占用。
+   - 不勾 "Copy the `main` branch only"（要完整历史）。
+   - 点绿色 **Create fork**，等待几秒页面跳转。
+4. 校验 fork 关系：新仓库页左上角仓库名下方必须出现 **"forked from <OWNER>/<REPO>"**，以及分支状态行 **"This branch is up to date with <OWNER>/<REPO>:main"** 和一个 **Sync fork** 按钮。
+   - 有这三样 = 真 fork。
+   - 只有仓库、没有 "forked from" = 走成了 import 或普通上传，见第 4 节对比。
+5. **Fork 的已知缺失（必须接受并补齐）**：
+   - **tag 不会带过来**：分支上的标签页签会显示 "Nothing to show"。
+   - **Release 不会带过来**：Releases 页为空。
+   - 因此 fork 后 Releases 是空的属于**预期行为**，不是失败。附件补法见第 6 节。
+6. 记下 fork 后的地址 `https://github.com/<自己的用户名>/<REPO>`，后续所有设置都在这个仓库上做。
+
+## 4. Route B: Import (fallback) / 路线 B：Import
+
+仅当 Fork 不可用时使用。入口：`https://github.com/new/import`。
+
+1. 打开 `https://github.com/new/import`。
+2. **Your old repository's clone URL** 填上游地址 `https://github.com/<OWNER>/<REPO>`（公开仓库免凭据；私有仓库需填带 token 的 URL 或账号密码）。
+3. **Repository name** 填目标名，**Privacy** 选 Public。
+4. 点 **Begin import**，等待完成（大仓库需要几分钟），完成后点仓库链接进入。
+
+**Import 与 Fork 的实测差别（必须告知请求者，三条损失）：**
+
+1. **不是 fork**：没有 "forked from" 标记，没有 Sync fork 按钮，无法从 GitHub 界面追上上游。
+2. **不带仓库描述、话题（topics）、以及 Stars/Watch 之外的元数据**，需要手动补。
+3. **不复制 Release 附件文件**：Releases 列表可能带过来了标题，但附件是空的，必须手动重新上传。
+
+Import 的优势：**完整 git 历史 + 携带 tag**，适合需要靠 tag 追溯版本号的场景。代价是自动同步只能完全依赖第 5 节的 Actions 脚本（Fork 至少还有界面按钮保底）。
+
+## 5. Required: configure Actions auto-sync / 必做：配置自动同步
+
+模板文件：`references/sync-upstream.yml`。模板里的 `<OWNER>`、`<REPO>` 必须替换为**上游**的 owner 和仓库名，不要填自己。
+
+放置路径必须是 `.github/workflows/sync-upstream.yml`（三个层级，拼错任何一层 Actions 都不会识别）。
+
+要点说明：
+
+- **cron 用 UTC**：`17 3 * * *` = 每天 03:17 UTC = 北京时间 11:17。写成北京时间会偏移 8 小时。
+- **`@v7` 而不是 `@v4`**：`actions/checkout@v4` 依赖 Node 20，已被 GitHub 弃用，运行时会出黄色弃用警告；`@v7` 对应 Node 24。
+- **先判祖先再 merge**：脚本先跑 `git merge-base --is-ancestor upstream/main HEAD`，已是最新就 `exit 0`，避免产生空提交把仓库历史搅乱。
+- **不使用强推**：真实冲突时 workflow 会失败（红叉），不会覆盖任何内容，需要人工解决。
+- 同步只覆盖 `main` 分支；其他分支要复制该 step 并改 `ref` 与远程分支名。
+
+### 5.1 仓库设置（必须先改，否则 push 必失败）
+
+**Settings → Actions → General → 页面底部 Workflow permissions → 选 "Read and write permissions" → Save。**
+
+GitHub 新仓库的默认值是 **Read repository contents permission**（只读）。只读状态下 workflow 能正常启动、能 fetch、能 merge，但最后 `git push origin main` 会被拒（403 / permission denied）。这一步是最常见的"跑得到红叉"原因，且报错信息不直观。
+
+改完刷新 Settings 页面确认单选按钮仍停在 "Read and write permissions"，避免点 Save 时被页面顶部的其他保存动作冲掉。
+
+## 6. Required: migrate Release assets / 必做：把 Release 附件搬到自己的仓库
+
+Fork 和 Import 都拿不到 Release 的**实际附件文件**，重传是唯一办法。Windows 环境实测流程：
+
+1. 打开上游 Release 页，记录：tag 名、Release 标题、说明要点、资产文件名、页面显示的 SHA-256（若有）。
+2. 下载并校验（PowerShell）：
+   ```powershell
+   Invoke-WebRequest -Uri <asset-url> -OutFile <本地路径> -MaximumRedirection 5
+   Get-FileHash -Algorithm SHA256 <本地路径>
+   ```
+   `-MaximumRedirection 5` 用来跟 GitHub 的 release 重定向；把算出的 hash 与页面上的 sha256 逐位比对，不一致就重新下载。
+3. 在自己仓库进入 **Releases → Draft a new release**。
+4. **Choose a tag** 填与上游**同名**的 tag（不存在则选 "Create new tag: … on publish"）；**Target** 选 `main`。
+5. **Release title** 填标题；说明里写明镜像来源与校验值，例如：
+   ```
+   镜像自 https://github.com/<OWNER>/<REPO> 的 v1.2.3
+   SHA-256: <hash>
+   ```
+   写清楚来源是后续排障时唯一可靠的线索。
+6. 上传附件：点 **"Attach binaries by dropping them here or selecting them"** 区域。
+7. 系统文件选择框弹出后，**把完整本地路径直接粘贴进"文件名"输入框并回车**。比在目录树里逐级点选稳定得多，也不会因为文件被浏览器过滤而看不到。
+8. 点 **Publish release**，然后回到 Releases 页确认附件出现在 assets 列表里且大小正确。
+
+## 7. Verification checklist / 验证清单
+
+**禁止用 UI 状态或"看起来成功了"下结论，一律用导航结果或运行日志验证。**
+
+1. 仓库存在：直接用地址访问 `https://github.com/<自己的用户名>/<REPO>`，404 即为没建成。
+2. 归属正确：页面左上角显示自己的用户名，不是上游 owner。
+3. fork 关系（仅 Fork 路线）：出现 "forked from" 与 Sync fork 按钮。
+4. 工作流被识别：Actions 页左侧列表出现 "Sync fork with upstream"。
+5. 手动触发一次：Actions → 该工作流 → **Run workflow** → 绿色 Run workflow 按钮。首次成功耗时约 10 秒。
+6. 看日志而不是看图标：点进 run → 点 job `sync` → 展开 **Merge upstream main** → 必须看到 `Already up to date with upstream.`（首次同步时则应是 fast-forward 成功、无冲突）。
+7. 权限验证：日志里 `git push` 一段没有 403；若有 403，回 5.1 改 Workflow permissions 后重跑。
+8. 附件验证：Releases 页的 assets 数量与上游一致，`Get-FileHash` 结果与上游页面 SHA-256 一致。
+
+## 8. Common pitfalls / 常见坑
+
+### 8.1 "按钮点不动"的错误判断（高频误判）
+
+用屏幕坐标点击按钮时，Windows 通知弹窗、输入法浮层、悬浮 tooltip 会吞掉点击事件，表现为按钮毫无反应，极易误判为"按钮被禁用"或"页面卡死"。
+
+正确判断方法：
+
+- 用 **UI Automation 读控件属性**，确认 `isEnabled` 与可用 patterns。`isEnabled=true` 且 patterns 含 `Invoke`，就说明按钮是好的，问题在点击投递而不是按钮状态。
+- **操作优先用控件调用（Invoke / 元素的默认 action）而不是坐标点击**：不移动鼠标、不抢焦点、不受任何弹窗遮挡影响。
+- 只有当控件树为空（自绘 UI、游戏画面、远程桌面画面）时才退回 **坐标点击 + OCR** 验证。
+- 装了 DSH 的 computer-use 插件时，优先用 `find` / `invoke` 一类控件级操作，不要先上坐标点击。
+
+### 8.2 Fork 后看起来"仓库是空的"
+
+Fork 后 Releases 为空、标签下拉显示 "Nothing to show"，都是设计如此，不是 fork 失败。判断 fork 成功的唯一依据是 "forked from" 标记与 Sync fork 按钮。
+
+### 8.3 workflow 能跑但 push 失败（403）
+
+99% 是 Workflow permissions 仍为只读。路径固定：Settings → Actions → General → Workflow permissions → Read and write permissions → Save。改完必须手动重跑一次，历史失败不会自动重试。
+
+### 8.4 定时任务 60 天后静默停止
+
+公共仓库连续 **60 天无提交活动**，GitHub 会自动暂停该仓库的定时工作流。表现是到期不跑、没有任何通知。唤醒方式：Actions 页手动 **Run workflow** 一次即可恢复。长期维护建议在上游有更新时自然产生提交，或在第 60 天前后手动跑一次。
+
+### 8.5 定时失败没有提醒
+
+`schedule` 触发失败不会弹窗、不发邮件（除非单独配置通知），红叉只在 Actions 页里。需要可靠提醒就得自己加失败通知步骤或定期人工检查。
+
+### 8.6 冲突处理
+
+上游改了同名文件且自己的 fork 也改过，`git merge --no-edit upstream/main` 冲突，workflow 失败并停在未合并状态。脚本不会强推覆盖，这是安全设计。处理方式：本地 clone → `git fetch upstream && git merge upstream/main` → 解决冲突 → push；或直接放弃本地改动、用上游版本覆盖该文件后重跑。
+
+### 8.7 只能同步一个分支
+
+模板写死 `main`。上游若用 `master` 或有多条发布分支，需同步修改 `ref`、`git fetch upstream <branch>`、`git push origin <branch>` 三处，一条分支一个 job。
+
+### 8.8 Fork 仓库不能设为私有
+
+GitHub 规定 fork 出来的仓库不能转为私有，Settings 里会直接拒绝；唯一出口是 **Leave fork network**（Settings 底部 Danger Zone 附近），但离开 fork 网络后 Sync fork 按钮消失，只能靠第 5 节的脚本同步。要求私有仓库时，直接走 Import，再设为私有。
+
+### 8.9 路径/文件名类低级错误
+
+- 工作流必须放在 `.github/workflows/`，文件名后缀必须是 `.yml` 或 `.yaml`。
+- 上传文件时系统文件名输入框粘完整路径最稳，避免目录树过滤导致文件"看不见"。
+- 替换占位符时不要把 `<OWNER>/<REPO>` 换成自己的账号，否则会同步到自己。
+
+## 9. Reporting back to the user / 输出给用户的汇报要点
+
+汇报只讲结论与证据，不写过程流水账：
+
+1. **仓库地址**：`https://github.com/<用户名>/<REPO>`（给可直接点的链接）。
+2. **走的是哪条路线**：fork 还是 import；若是 import，明确说出三条损失（不是 fork、无 Sync fork、无描述/话题）。
+3. **自动同步状态**：cron 表达式换算成当地时间的说明（`17 3 * * *` = 北京 11:17），以及手动触发那次 run 的日志结论（是否出现 `Already up to date with upstream.`）。
+4. **权限已改**：确认 Workflow permissions = Read and write，并说明这是必须步骤。
+5. **Release 附件**：搬迁了几个、文件名、SHA-256 是否与上游一致；未搬的说明原因。
+6. **遗留限制**（务必主动说明，不要让用户以为一劳永逸）：60 天无活动会被暂停、只同步 main、冲突会红叉需人工处理、定时失败无通知、fork 无法转私有。

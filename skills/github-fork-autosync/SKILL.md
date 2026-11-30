@@ -106,6 +106,21 @@ GitHub 新仓库的默认值是 **Read repository contents permission**（只读
 
 搬的时候一次把 Assets 全搬（平台不同的人都要用），不要只挑自己需要的那个平台。
 
+### 6.1 优先用自动化：让 workflow 自己搬（推荐，已实测）
+
+**不要在本机用 PowerShell/curl 下载上游附件再传上去。** GitHub 的 Release CDN 在国内常常只有几十 KB/s，200 MB 的包要下一个多小时；而 GitHub Actions 的 runner 在 GitHub 自己的网络里，同样的包 **2 分钟**就能完整镜像过去。
+
+`references/sync-upstream.yml` 已内置这一步（`Mirror latest upstream release`），用的就是 runner 上的 `gh`：
+
+- `gh release list --repo <UPSTREAM> --limit 1` 取上游最新 tag；**取不到就直接跳过**，绝不自己打包。
+- `gh release view` 检查本地是否已有同 tag，有就 `already mirrored` 跳过，幂等，重复运行安全。
+- `gh release create` 建镜像 Release（标题带「镜像备份」），`gh release download` 抓全部附件，`gh release upload --clobber` 上传。
+- 上传后 Releases 页会出现 `<REPO> <TAG>（镜像备份）`，附件名与上游完全一致。
+
+实测记录（CrossDesk v1.7.7）：12 个附件共 224 MB，runner 用时 2 分 19 秒完成，所有附件的 SHA-256 与上游页面显示的一致。
+
+只有在「用户要求立刻拿到某一个包、且不想等定时任务」时才走手动路线（第 6 节正文那套）。
+
 Fork 和 Import 都拿不到 Release 的**实际附件文件**，重传是唯一办法。Windows 环境实测流程：
 
 1. 打开上游 Release 页，记录：tag 名、Release 标题、说明要点、资产文件名、页面显示的 SHA-256（若有）。
@@ -227,4 +242,5 @@ GitHub 只在**默认分支**上注册 workflow。别人仓库的默认分支可
 4. **权限已改**：确认 Workflow permissions = Read and write，并说明这是必须步骤。
 5. **Release 附件**：搬迁了几个、文件名、SHA-256 是否与上游一致；未搬的说明原因。
 6. **遗留限制**（务必主动说明，不要让用户以为一劳永逸）：60 天无活动会被暂停、只同步 main、冲突会红叉需人工处理、定时失败无通知、fork 无法转私有。
+
 

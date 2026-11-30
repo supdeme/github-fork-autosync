@@ -1,10 +1,15 @@
+# 复制到 fork 仓库的 .github/workflows/sync-upstream.yml
+# 把 <OWNER>/<REPO> 换成上游仓库；把 <DEFAULT_BRANCH> 换成 fork 的默认分支
 name: Sync fork with upstream
+
 on:
   schedule:
-    - cron: "17 3 * * *"
+    - cron: "17 3 * * *"   # UTC 03:17 = 北京 11:17
   workflow_dispatch:
+
 permissions:
-  contents: write
+  contents: write          # 少了这行，push 会 403
+
 jobs:
   sync:
     runs-on: ubuntu-latest
@@ -14,6 +19,7 @@ jobs:
         with:
           ref: main
           fetch-depth: 0
+
       - name: Merge upstream main
         run: |
           git config user.name "github-actions[bot]"
@@ -22,7 +28,37 @@ jobs:
           git fetch upstream main
           if git merge-base --is-ancestor upstream/main HEAD; then
             echo "Already up to date with upstream."
+          else
+            git merge --no-edit upstream/main
+            git push origin main
+          fi
+
+      # 关键一步：把上游最新 Release 的 tag + 全部附件镜像到自己的仓库。
+      # 上游没有 Release 时自动跳过，绝不自己打包。
+      - name: Mirror latest upstream release (tags + assets)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          UPSTREAM=<OWNER>/<REPO>
+          TAG=$(gh release list --repo "$UPSTREAM" --limit 1 --json tagName -q '.[0].tagName' 2>/dev/null || true)
+          if [ -z "$TAG" ]; then
+            echo "upstream has no releases, skip mirroring"
             exit 0
           fi
-          git merge --no-edit upstream/main
-          git push origin main
+          echo "upstream latest release tag: $TAG"
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "already mirrored: $TAG"
+            exit 0
+          fi
+          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" \
+            --title "<REPO> $TAG（镜像备份）" \
+            --notes "镜像自 $UPSTREAM 的 $TAG 发布包。文件名与内容均未改动。" \
+            --latest
+          mkdir -p /tmp/assets
+          gh release download "$TAG" --repo "$UPSTREAM" --dir /tmp/assets --pattern "*" || true
+          if ls /tmp/assets/* >/dev/null 2>&1; then
+            gh release upload "$TAG" /tmp/assets/* --repo "$GITHUB_REPOSITORY" --clobber
+            echo "uploaded: $(ls /tmp/assets | wc -l)"
+          else
+            echo "no binary assets upstream"
+          fi

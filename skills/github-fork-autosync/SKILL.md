@@ -1,6 +1,6 @@
 ---
 name: github-fork-autosync
-description: 在 GitHub 上把一个别人的仓库完整克隆到自己账号下（优先 fork，失败则 import），并配置每天自动与上游同步、把 Release 安装包也搬到自己的仓库，做到原作者删库也能独立使用。适用于"帮我把某个 GitHub 仓库复制/克隆/镜像到我的账号并保持更新"这类请求。
+description: 在 GitHub 上把一个别人的仓库完整克隆到自己账号下（优先 fork，失败则 import），配置每天自动与上游同步、把 Release 安装包搬到自己的仓库，做到原作者删库也能独立使用；并统一自己原创仓库的授权策略（源码公开、可改可再开源、禁止商用含衍生）。适用于"帮我把某个 GitHub 仓库复制/克隆/镜像到我的账号并保持更新"和"我开源的仓库要禁止商用"这类请求。
 ---
 
 # GitHub 仓库克隆/分叉 + 自动同步
@@ -178,7 +178,37 @@ GitHub 规定 fork 出来的仓库不能转为私有，Settings 里会直接拒�
 - 上传文件时系统文件名输入框粘完整路径最稳，避免目录树过滤导致文件"看不见"。
 - 替换占位符时不要把 `<OWNER>/<REPO>` 换成自己的账号，否则会同步到自己。
 
-## 9. Reporting back to the user / 输出给用户的汇报要点
+### 8.10 Fork 页面默认只复制一个分支
+
+`/fork` 页面底部有 `Copy the <branch> branch only` 复选框，**默认是勾上的**。勾着提交等于只复制那一个分支，`main` 可能压根不存在，后面的工作流全部作废。
+
+**先取消勾选，再点 Create fork。** 如果已经勾错了：fork 出来删掉重建，比事后补分支省事。
+
+### 8.11 默认分支不是 main 时，Actions 认不到你的工作流
+
+GitHub 只在**默认分支**上注册 workflow。别人仓库的默认分支可能是 `mcp`、`dev`、`master`，你把 `sync-upstream.yml` 提到 `main` 后打开 Actions 会看到 "This workflow does not exist"。
+
+两种修法：
+
+1. Settings → General → Default branch 改成 `main`（要点确认弹窗，容易点错）。
+2. **更快**：把同一份 workflow 文件也提交到默认分支。文件里 `ref: main` 照旧，schedule 从默认分支注册、作业 checkout 的仍是 `main`，属于正常用法。
+
+验证：Actions 左侧 Workflows 列表里出现 `Sync fork with upstream` 才算注册成功。
+## 9. Licensing policy / 授权策略（默认非商用）
+
+用户对自己**原创**仓库的默认要求（当次没特别说明就按这个来）：
+
+- **允许**：他人使用、复制、修改，并把修改版继续开源 / 再分发。
+- **禁止**：任何商业用途——出售、出租、许可、集成或捆绑进付费产品与服务、广告变现、付费下载、按次收费、代客部署收费、在公司内用于营利性经营。
+- **衍生同样禁止商用**：改过的版本也受同一约束，不能换个名字就拿去卖。
+- **保留声明**：再分发必须带 LICENSE 与版权声明，不得移除或改写。
+
+落地：在仓库根目录放 `LICENSE`（模板见 `references/noncommercial-license.txt`），README 末尾补一段中文说明。**不要**用 MIT / Apache-2.0 / BSD，它们明确允许商用，和需求相反。
+
+必须跟用户讲清的一句话：**「源码公开 + 禁止商用」严格来说不是 OSI 认可的开源许可，而是 source-available。** GitHub 的 About 会显示 `View license`，不是 `MIT license`。别让用户以为自己在用 OSI 开源证。
+
+边界：只对自己原创的仓库套这套策略。**fork 来的别人仓库一律保留上游 LICENSE**，改动上游许可属于侵权。
+## 10. Reporting back to the user / 输出给用户的汇报要点
 
 汇报只讲结论与证据，不写过程流水账：
 
@@ -188,3 +218,4 @@ GitHub 规定 fork 出来的仓库不能转为私有，Settings 里会直接拒�
 4. **权限已改**：确认 Workflow permissions = Read and write，并说明这是必须步骤。
 5. **Release 附件**：搬迁了几个、文件名、SHA-256 是否与上游一致；未搬的说明原因。
 6. **遗留限制**（务必主动说明，不要让用户以为一劳永逸）：60 天无活动会被暂停、只同步 main、冲突会红叉需人工处理、定时失败无通知、fork 无法转私有。
+

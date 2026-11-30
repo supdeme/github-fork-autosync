@@ -244,3 +244,34 @@ GitHub 只在**默认分支**上注册 workflow。别人仓库的默认分支可
 6. **遗留限制**（务必主动说明，不要让用户以为一劳永逸）：60 天无活动会被暂停、只同步 main、冲突会红叉需人工处理、定时失败无通知、fork 无法转私有。
 
 
+
+
+### 8.12 镜像 tag 会反过来触发上游的 Release 流程（必做前置动作）
+
+`gh release create <tag>` 在 fork 里除了建 Release，**还会推一个同名 tag**。上游仓库如果配了 `on: push: tags:` 的 Release 工作流，这一下就会把它唤醒；fork 里没有签名密钥、发布 token、公证环境，必然失败，而且是**每次镜像都失败一次**。
+
+正确顺序（推 `sync-upstream.yml` 之前就做完）：
+
+1. 打开 fork 的 Actions 侧栏，认清楚哪些是上游自带、哪些是你自己的。
+2. **先禁用**这几类上游工作流：`Release`、`Release Dry Run`、`Supply Chain`、`CI`（Rust/C++/Node 全量测试在 fork 里通常跑不动）、以及任何 macOS / 签名 / 公证专用流程。
+3. 再推同步工作流、再跑第一次。
+4. 只保留 `Sync fork with upstream` 和你确实想当探针的轻量流程（如 `linux-e2e`、`windows capability probe`，它们默认只手动/定时触发）。
+
+禁用不会影响 `merge-upstream`；同步只是合并代码，不依赖任何上游 CI。
+
+### 8.13 禁用工作流只挡未来，不挡正在跑的
+
+点完 `Disable workflow` 之后，**之前已经在排队或运行中的运次会继续跑完**，跑完照样发 `Run failed` 邮件。这很容易被误判成"禁用没生效"。
+
+排查话术：
+
+- 看邮件里的 run id / 时间——如果启动时间早于禁用时间，那就是存量，不用管。
+- 看 Actions 页面：`Queued` 状态的幽灵运次不会自己消失，需要在该行的 `…` → `Cancel run` 手动取消，否则它会一直占着黄点。
+
+判断"是否真的修好"的唯一标准：**禁用之后新产生的事件里，不再出现这些工作流**。
+
+### 8.14 Fork 对话框的"只复制默认分支"会弹回来
+
+在 `/<upstream>/fork` 页面取消勾选 `Copy the <branch> branch only` 后，点 `Create fork` 的瞬间它会被重新勾上——实测多次如此，不是错觉。
+
+结论：**别指望靠这个勾选拿到全部分支**。要么接受只复制默认分支（对自动同步完全够用，`merge-upstream` 只合并默认分支），要么创建完再用 `git push` 把需要的分支补上。

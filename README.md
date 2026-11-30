@@ -264,3 +264,14 @@ Fork 出来的仓库**不能**直接改成私有，GitHub 会拒绝；唯一出�
 落地的做法：仓库根目录放一份 `LICENSE`（本仓库 `skills/github-fork-autosync/references/noncommercial-license.txt` 里有现成模板），README 末尾补一段中文说明，让下载的人一眼看见。
 
 对 fork 来的仓库：**保留上游 LICENSE 不动**。改别人的许可证不是「自定义授权」，是侵权。
+
+---
+
+## Release（安装包）搬运的硬规则
+
+- **原仓库有 Release 附件 → 必须全搬**，文件名不改、内容不动，搬完核对 SHA-256。
+- **原仓库没有 Release → 不要自己打包。** 不要用 PyInstaller / electron-builder 之类重新构建一个放上去。用户要的是「原作者的成品能长期下载」，不是你自己造的构建产物。
+- fork 默认不继承 tag 和 Release，所以「fork 里没有」不代表「上游没有」，判断必须回上游 `releases/latest` 看 Assets 数量。
+判断口径：上游 `releases/latest` 页面 Assets 数为 0，或 Releases 页显示 "There aren't any releases here"。
+
+注意：GitHub 的 Release CDN 在国内网络可能只有几十 KB/s，200 MB 级的包要预留时间，别当它是秒下。

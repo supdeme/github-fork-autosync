@@ -319,3 +319,28 @@ curl.exe -s https://api.github.com/repos/<YOU>/<REPO>/releases |
 `macos-sysdata` 上游有 `chore: relicense to proprietary` 提交——即项目从开源转向专有许可。这类情况**不要**顺手改成自己的许可证：fork 的价值是"原样镜像"，改许可会让 fork 与原项目法律状态不一致。
 
 正确做法：只记录事实（在交付说明里点明"该 fork 沿用上游专有许可"），不改 `LICENSE` 文件。
+
+### 8.19 Fork 同名冲突：只能加 owner 前缀，改名后 fork 关系不变
+
+同一个账号下不能有两个同名仓库。当两个**不同的上游仓库名字相同**（如 `emilkowalski/skills` 与 `mattpocock/skills` 都叫 `skills`）时，第二个 fork 必须在 `/fork` 页面的 `Repository name` 里改名。
+
+推荐命名：**`<上游owner>-<原名>`**，例如 `emilkowalski-skills`、`mattpocock-skills`。理由：保留原名做后缀便于识别，前缀标明来源，且不会与将来新增的上游冲突。
+
+要点：
+
+1. 改名只影响 URL，**fork 关系保留**（页面仍显示 `forked from <upstream>`），`merge-upstream` 与每日同步不受影响。
+2. `sync-upstream.yml` 里的 `UPSTREAM` 变量指向**上游全名**（`owner/repo`），与本仓库名无关，所以改名后无需改工作流。
+3. 旧 URL 会 301 跳转到新 URL，但本地 clone 的 `origin` 仍是旧地址；重命名后如要彻底干净，执行 `git remote set-url origin <新地址>`。
+4. `/fork` 页面默认把名字填成上游名，一旦与已有仓库冲突，页面会实时提示 `The repository <name> already exists on this account`。**看到这条提示不要点 Create fork**，先改名。
+
+### 8.20 `Run workflow` 二次弹窗的按钮坐标不固定，必须每次数
+
+点 `Run workflow` 后会弹出一个含 `Use workflow from` 下拉的小窗，里面的绿色 `Run workflow` 按钮**纵向位置随内容浮动**（实测同一仓库两次分别落在 y≈410 与 y≈521，相差 110px）。沿用上次坐标会点在按钮外，表现为"弹窗关闭但没生成运次"。
+
+正确做法：
+
+1. 点击 `Run workflow` 后**先截图**；
+2. 在截图上确认绿色按钮的实际位置再点；
+3. 点击成功的标志：按钮变成加载态（转圈），随后页面顶部出现 `Workflow run was successfully requested.`。
+
+排查口诀：**"点了没反应" 90% 是坐标错，不是 GitHub 故障**。先验证是否有运次生成（刷新列表或看 API），再考虑别的原因。

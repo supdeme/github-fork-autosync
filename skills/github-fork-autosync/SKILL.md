@@ -275,3 +275,47 @@ GitHub 只在**默认分支**上注册 workflow。别人仓库的默认分支可
 在 `/<upstream>/fork` 页面取消勾选 `Copy the <branch> branch only` 后，点 `Create fork` 的瞬间它会被重新勾上——实测多次如此，不是错觉。
 
 结论：**别指望靠这个勾选拿到全部分支**。要么接受只复制默认分支（对自动同步完全够用，`merge-upstream` 只合并默认分支），要么创建完再用 `git push` 把需要的分支补上。
+
+### 8.15 上游没有 `.github/workflows` 时，第 8.12 步直接跳过
+
+实测 `Jarvis322/macos-sysdata`：`.github/` 下只有 `ISSUE_TEMPLATE`、`FUNDING.yml`、`PULL_REQUEST_TEMPLATE.md`，**没有任何工作流文件**。打开 `/tree/main/.github/workflows` 会直接 404。
+
+判断顺序：
+
+1. 先看 fork 首页有没有 `Actions` 标签页——没有就说明这个仓库从来没配过 CI，`8.12` 的"逐个禁用"整段不适用。
+2. 再看 `.github/workflows` 目录是否存在；404 即确认无工作流。
+3. 这种情况下**只装 `sync-upstream.yml` 就够**，别去 `Settings → Actions` 里翻列表浪费时间。
+
+### 8.16 用 API 核对"Release 镜像是否真的成功"，别靠网页
+
+`/releases` 页面在标签页开太多时会白屏，或赶上网络抖动直接 `ERR_CONNECTION_RESET`，很容易误判成"镜像失败"。用一条命令就能拿到权威结果：
+
+```powershell
+# 上游最新
+curl.exe -s https://api.github.com/repos/<UPSTREAM>/releases/latest |
+  ConvertFrom-Json | Select-Object tag_name, @{n='assets';e={($_.assets.name -join ', ')}}
+# 自己的 fork
+curl.exe -s https://api.github.com/repos/<YOU>/<REPO>/releases |
+  ConvertFrom-Json | Select-Object tag_name, @{n='assets';e={($_.assets.name -join ', ')}}
+```
+
+验收标准：**两边 `tag_name` 一致、`assets` 文件名与大小逐个相同**。
+
+实测 `macos-sysdata` 镜像结果（可作参照）：
+
+| 端 | tag | 附件 |
+|---|---|---|
+| 上游 Jarvis322 | v1.13.4 | SysDataMenu-1.13.4.dmg(8.6MB), SysDataMenu-1.13.4.zip(4.2MB), SystemDataUnpacked.dmg(8.6MB) |
+| fork supdeme | v1.13.4 | 同上，三个文件名与大小完全一致 |
+
+`gh release download --pattern "*"` 默认下载全部附件，大小天然对齐；只有附件里含子目录或 `.app` 内部结构时才需要额外校验。
+
+### 8.17 上游 Release 的 tag 会自动建到 fork，不需要手动打 tag
+
+`gh release create "$TAG" --repo "$GITHUB_REPOSITORY"` 会在目标仓库**自动创建同名 tag**（指向当前默认分支 HEAD 或 `--target` 指定提交）。所以"同步 tag"在镜像流程里是隐含完成的，不用额外写 `git tag` 或 `gh api` 动作。
+
+### 8.18 上游改许可（relicense）时，fork 保持原样不动
+
+`macos-sysdata` 上游有 `chore: relicense to proprietary` 提交——即项目从开源转向专有许可。这类情况**不要**顺手改成自己的许可证：fork 的价值是"原样镜像"，改许可会让 fork 与原项目法律状态不一致。
+
+正确做法：只记录事实（在交付说明里点明"该 fork 沿用上游专有许可"），不改 `LICENSE` 文件。

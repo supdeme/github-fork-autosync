@@ -344,3 +344,43 @@ curl.exe -s https://api.github.com/repos/<YOU>/<REPO>/releases |
 3. 点击成功的标志：按钮变成加载态（转圈），随后页面顶部出现 `Workflow run was successfully requested.`。
 
 排查口诀：**"点了没反应" 90% 是坐标错，不是 GitHub 故障**。先验证是否有运次生成（刷新列表或看 API），再考虑别的原因。
+
+### 8.21 `git push` 同步会被 `.github/workflows/*` 挡住 —— 改用服务端 merge-upstream
+
+**实测故障**：PowerToys fork 的定时同步失败，日志为
+
+```
+! [remote rejected] main -> main
+  (refusing to allow a GitHub App to create or update workflow
+   `.github/workflows/dependency-review.yml` without `workflows` permission)
+error: failed to push some refs to 'https://github.com/<you>/<repo>'
+```
+
+原因：`GITHUB_TOKEN` 是安装令牌，**没有 `workflows` 权限**，任何包含 `.github/workflows/` 变更的 push 都会被服务端拒绝。上游越活跃（如 PowerToys 经常改自己的 CI），这个坑越早踩到。
+
+> 注意：`permissions:` 里写 `workflows: write` 是无效的，GITHUB_TOKEN 根本没有这个 scope，不要浪费时间。
+
+**正确做法：用 `merge-upstream` 服务端合并**，它由 GitHub 内部执行，绕开 push 限制：
+
+```yaml
+      - name: Merge upstream main (server-side API)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -o pipefail
+          OUT=$(gh api -X POST "repos/${GITHUB_REPOSITORY}/merge-upstream" -f branch=main 2>&1) && {
+            echo "merge-upstream OK:"; echo "$OUT"; exit 0
+          }
+          echo "merge-upstream 失败输出: $OUT"
+          if echo "$OUT" | grep -qi "already up to date"; then
+            echo "已是最新，视为成功"; exit 0
+          fi
+          echo "::error::服务端合并失败"; exit 1
+```
+
+要点：
+
+1. **不要**再写 `git remote add upstream / git fetch / git merge / git push` —— 只要上游改过 workflow 文件就必然失败。
+2. `merge-upstream` 返回 409/422 时多半是"already up to date"或真冲突，必须先 grep 判断，否则会把正常情况当失败。
+3. 该接口**有频率限制**（约每分钟一次），高频手动触发会拿到 429。
+4. 若确实必须走 git push（例如要在 fork 里保留自己的 workflow 改动），只能换成带 `workflow` scope 的 PAT 存为 secret，`GITHUB_TOKEN` 无法替代。

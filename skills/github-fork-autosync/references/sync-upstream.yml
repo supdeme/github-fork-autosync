@@ -1,5 +1,6 @@
 # 复制到 fork 仓库的 .github/workflows/sync-upstream.yml
-# 把 <OWNER>/<REPO> 换成上游仓库；把 <DEFAULT_BRANCH> 换成 fork 的默认分支
+# 把 <OWNER>/<REPO> 换成上游仓库；把 <DEFAULT_BRANCH> 换成要同步的分支（通常是 main）
+# 方案：快照对齐 + 保留 fork 自己的 workflow 目录（GITHUB_TOKEN 没有 workflows 权限，见 SKILL.md §8.21）
 name: Sync fork with upstream
 
 on:
@@ -8,7 +9,7 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: write          # 少了这行，push 会 403
+  contents: write
 
 jobs:
   sync:
@@ -17,24 +18,29 @@ jobs:
       - name: Checkout fork
         uses: actions/checkout@v7
         with:
-          ref: main
           fetch-depth: 0
 
-      - name: Merge upstream main
+      - name: Align repo with upstream (keep fork workflows)
         run: |
+          set -euo pipefail
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git remote add upstream https://github.com/<OWNER>/<REPO>.git || true
-          git fetch upstream main
-          if git merge-base --is-ancestor upstream/main HEAD; then
-            echo "Already up to date with upstream."
-          else
-            git merge --no-edit upstream/main
-            git push origin main
+          git remote add upstream https://github.com/<OWNER>/<REPO>.git
+          git fetch --depth=1 upstream <DEFAULT_BRANCH>
+          BEFORE=$(git rev-parse HEAD)
+          UPSTREAM_SHA=$(git rev-parse FETCH_HEAD)
+          git read-tree -u --reset FETCH_HEAD
+          rm -rf .github/workflows
+          git checkout "$BEFORE" -- .github/workflows 2>/dev/null || true
+          git add -A
+          if git diff --cached --quiet; then
+            echo "already up to date with upstream $UPSTREAM_SHA"
+            exit 0
           fi
+          git commit -m "chore(sync): align with upstream ${UPSTREAM_SHA:0:7}"
+          git push origin HEAD:<DEFAULT_BRANCH>
 
-      # 关键一步：把上游最新 Release 的 tag + 全部附件镜像到自己的仓库。
-      # 上游没有 Release 时自动跳过，绝不自己打包。
+      # 把上游最新 Release 的 tag + 全部附件镜像到自己的仓库；上游没有 Release 时自动跳过，绝不自己打包。
       - name: Mirror latest upstream release (tags + assets)
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -56,9 +62,14 @@ jobs:
             --latest
           mkdir -p /tmp/assets
           gh release download "$TAG" --repo "$UPSTREAM" --dir /tmp/assets --pattern "*" || true
-          if ls /tmp/assets/* >/dev/null 2>&1; then
-            gh release upload "$TAG" /tmp/assets/* --repo "$GITHUB_REPOSITORY" --clobber
-            echo "uploaded: $(ls /tmp/assets | wc -l)"
+          COUNT=$(ls -1 /tmp/assets 2>/dev/null | wc -l)
+          if [ "$COUNT" -gt 0 ]; then
+            # 资产多时每 8 个一批上传
+            find /tmp/assets -maxdepth 1 -type f | sort | split -l 8 - /tmp/chunk_
+            for c in /tmp/chunk_*; do
+              gh release upload "$TAG" $(tr '\n' ' ' < "$c") --repo "$GITHUB_REPOSITORY" --clobber || true
+            done
+            echo "uploaded assets: $COUNT"
           else
-            echo "no binary assets upstream"
+            echo "no assets to upload"
           fi

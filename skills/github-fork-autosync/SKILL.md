@@ -9,6 +9,8 @@ description: 在 GitHub 上把一个别人的仓库完整克隆到自己账号�
 
 三条必须同时满足才算完成：仓库存在且归属正确、自动同步工作流已跑通、Release 附件已落到自己仓库。缺一条都不算做完。
 
+> **2026-12 起：同步脚本统一为 v2（read-tree 快照对齐）。** 旧的 git push / merge-upstream 两种写法都会被 workflow 权限挡住，见 §8.21；模板见 `references/sync-upstream.yml`。
+
 ## 1. When to fork, when to import / 适用场景与判断
 
 | 情形 | 选择 |
@@ -150,7 +152,7 @@ Fork 和 Import 都拿不到 Release 的**实际附件文件**，重传是唯一
 2. 归属正确：页面左上角显示自己的用户名，不是上游 owner。
 3. fork 关系（仅 Fork 路线）：出现 "forked from" 与 Sync fork 按钮。
 4. 工作流被识别：Actions 页左侧列表出现 "Sync fork with upstream"。
-5. 手动触发一次：Actions → 该工作流 → **Run workflow** → 绿色 Run workflow 按钮。首次成功耗时约 10 秒。
+5. 手动触发一次（若弹窗报 `Workflow details could not be loaded`，见 §8.24；实在点不动就等下一次定时）：Actions → 该工作流 → **Run workflow** → 绿色 Run workflow 按钮。首次成功耗时约 10 秒。
 6. 看日志而不是看图标：点进 run → 点 job `sync` → 展开 **Align repo with upstream (keep fork workflows)** → 必须看到 `already up to date with upstream <sha>` 或 `chore(sync): align with upstream <sha>` 提交成功。
 7. 权限验证：日志里 `git push` 一段没有 403/422；若出现 `Refusing to allow a GitHub App to create or update workflow`，说明用的还是旧模板或 `.github/workflows` 没恢复成 fork 版本（见 §8.21）。
 8. 附件验证：Releases 页的 assets 数量与上游一致，`Get-FileHash` 结果与上游页面 SHA-256 一致。
@@ -178,19 +180,23 @@ Fork 后 Releases 为空、标签下拉显示 "Nothing to show"，都是设计�
 
 ### 8.4 定时任务 60 天后静默停止
 
-公共仓库连续 **60 天无提交活动**，GitHub 会自动暂停该仓库的定时工作流。表现是到期不跑、没有任何通知。唤醒方式：Actions 页手动 **Run workflow** 一次即可恢复。长期维护建议在上游有更新时自然产生提交，或在第 60 天前后手动跑一次。
+公共仓库连续 **60 天无提交活动**，GitHub 会自动暂停该仓库的定时工作流。表现是到期不跑、没有任何通知。唤醒方式：Actions 页手动 **Run workflow** 一次即可恢复（若弹窗报 Workflow details could not be loaded，见 §8.24）。长期维护建议在上游有更新时自然产生提交，或在第 60 天前后手动跑一次。
 
-### 8.5 定时失败没有提醒
+### 8.5 定时失败会发邮件，但邮件里没有原因
 
-`schedule` 触发失败不会弹窗、不发邮件（除非单独配置通知），红叉只在 Actions 页里。需要可靠提醒就得自己加失败通知步骤或定期人工检查。
+实测 GitHub 会在 `schedule` 失败时给仓库所有者/最近修改 workflow 的人发 "Run failed" 邮件（本次 agent-desktop、PowerToys 都收到了），但邮件里**没有失败原因**，还得点进日志看。别依赖它做唯一提醒：重要仓库还是加一个失败通知 job，或自己定期看 Actions 列表。
 
-### 8.6 冲突处理
+### 8.6 冲突处理（v2 下不再有合并冲突，但本地改动会被覆盖）
 
-上游改了同名文件且自己的 fork 也改过，`git merge --no-edit upstream/main` 冲突，workflow 失败并停在未合并状态。脚本不会强推覆盖，这是安全设计。处理方式：本地 clone → `git fetch upstream && git merge upstream/main` → 解决冲突 → push；或直接放弃本地改动、用上游版本覆盖该文件后重跑。
+v2 用 `read-tree -u --reset FETCH_HEAD` 把整棵树换成上游快照，**不会产生 merge 冲突**，但代价是：**除 `.github/workflows/` 以外，你在 fork 里手改的任何文件，都会在下次同步时被上游版本覆盖**（上游删了的文件也会被删）。所以：
+
+- 想长期保留的 fork 侧改动，不要直接放 fork 的 main 上；另开分支/本地仓库保存，或提 PR 给上游。
+- 需要保留的自定义 workflow 就放在 `.github/workflows/` 下——这个目录会被 v2 原样保留（见 §8.21）。
+- 若你用旧模板（git merge）撞上冲突：workflow 会红叉停住，按 git 的冲突流程处理，或干脆换成 v2 让树对齐。
 
 ### 8.7 只能同步一个分支
 
-模板写死 `main`。上游若用 `master` 或有多条发布分支，需同步修改 `ref`、`git fetch upstream <branch>`、`git push origin <branch>` 三处，一条分支一个 job。
+模板写死 `main`。上游若用 `master` 或有多条发布分支，需同步修改 `git fetch --depth=1 upstream <branch>` 与 `git push origin HEAD:<branch>` 两处（v2 没有 `ref:` 字段），一条分支一个 job。
 
 ### 8.8 Fork 仓库不能设为私有
 
@@ -218,37 +224,10 @@ GitHub 只在**默认分支**上注册 workflow。别人仓库的默认分支可
 2. **更快**：把同一份 workflow 文件也提交到默认分支。文件里 `ref: main` 照旧，schedule 从默认分支注册、作业 checkout 的仍是 `main`，属于正常用法。
 
 验证：Actions 左侧 Workflows 列表里出现 `Sync fork with upstream` 才算注册成功。
-## 9. Licensing policy / 授权策略（默认非商用）
-
-用户对自己**原创**仓库的默认要求（当次没特别说明就按这个来）：
-
-- **允许**：他人拿去用、拿去改、也可以把改完的版本继续开源 / 再分发。
-- **禁止**：任何商业用途——出售、出租、许可、集成或捆绑进付费产品与服务、广告变现、付费下载、按次收费、代客部署收费、在公司内用于营利性经营。
-- **衍生同样禁止商用**：改过的版本也受同一约束，不能换个名字就拿去卖。
-- **保留声明**：再分发必须带 LICENSE 与版权声明，不得移除或改写。
-
-落地：在仓库根目录放 `LICENSE`（模板见 `references/noncommercial-license.txt`），README 末尾补一段中文说明。**不要**用 MIT / Apache-2.0 / BSD，它们明确允许商用，和需求相反。
-
-必须跟用户讲清的一句话：**「源码公开 + 禁止商用」严格来说不是 OSI 认可的开源许可，而是 source-available。** GitHub 的 About 会显示 `View license`，不是 `MIT license`。别让用户以为自己在用 OSI 开源证。
-
-边界：只对自己原创的仓库套这套策略。**fork 来的别人仓库一律保留上游 LICENSE**，改动上游许可属于侵权。
-## 10. Reporting back to the user / 输出给用户的汇报要点
-
-汇报只讲结论与证据，不写过程流水账：
-
-1. **仓库地址**：`https://github.com/<用户名>/<REPO>`（给可直接点的链接）。
-2. **走的是哪条路线**：fork 还是 import；若是 import，明确说出三条损失（不是 fork、无 Sync fork、无描述/话题）。
-3. **自动同步状态**：cron 表达式换算成当地时间的说明（`17 3 * * *` = 北京 11:17），以及手动触发那次 run 的日志结论（是否出现 `Already up to date with upstream.`）。
-4. **权限已改**：确认 Workflow permissions = Read and write，并说明这是必须步骤。
-5. **Release 附件**：搬迁了几个、文件名、SHA-256 是否与上游一致；未搬的说明原因。
-6. **遗留限制**（务必主动说明，不要让用户以为一劳永逸）：60 天无活动会被暂停、只同步 main、冲突会红叉需人工处理、定时失败无通知、fork 无法转私有。
-
-
-
 
 ### 8.12 镜像 tag 会反过来触发上游的 Release 流程（必做前置动作）
 
-`gh release create <tag>` 在 fork 里除了建 Release，**还会推一个同名 tag**。上游仓库如果配了 `on: push: tags:` 的 Release 工作流，这一下就会把它唤醒；fork 里没有签名密钥、发布 token、公证环境，必然失败，而且是**每次镜像都失败一次**。
+`gh release create <tag>` 在 fork 里除了建 Release，**还会推一个同名 tag**。fork 里通常带着上游的 `on: push: tags:` 工作流副本（fork 复制了 workflow 文件），这个新 tag 会在**你的 fork 里**把它触发；fork 里没有签名密钥、发布 token、公证环境，必然失败，而且是**每次镜像都失败一次**。（是 fork 自己的那份在跑，不是上游仓库被唤醒——但照样会给你发失败邮件。）
 
 正确顺序（推 `sync-upstream.yml` 之前就做完）：
 
@@ -257,7 +236,7 @@ GitHub 只在**默认分支**上注册 workflow。别人仓库的默认分支可
 3. 再推同步工作流、再跑第一次。
 4. 只保留 `Sync fork with upstream` 和你确实想当探针的轻量流程（如 `linux-e2e`、`windows capability probe`，它们默认只手动/定时触发）。
 
-禁用不会影响 `merge-upstream`；同步只是合并代码，不依赖任何上游 CI。
+禁用不会影响 v2 同步（只做快照对齐，不依赖任何上游 CI）；反过来，上游 workflow 的新版本也不会被同步进 fork——`.github/workflows` 永远是 fork 自己的，见 §8.21。
 
 ### 8.13 禁用工作流只挡未来，不挡正在跑的
 
@@ -274,7 +253,7 @@ GitHub 只在**默认分支**上注册 workflow。别人仓库的默认分支可
 
 在 `/<upstream>/fork` 页面取消勾选 `Copy the <branch> branch only` 后，点 `Create fork` 的瞬间它会被重新勾上——实测多次如此，不是错觉。
 
-结论：**别指望靠这个勾选拿到全部分支**。要么接受只复制默认分支（对自动同步完全够用，`merge-upstream` 只合并默认分支），要么创建完再用 `git push` 把需要的分支补上。
+结论：**别指望靠这个勾选拿到全部分支**。要么接受只复制默认分支（对自动同步够用，v2 也只同步一条分支），要么创建完再手动把需要的分支补上。
 
 ### 8.15 上游没有 `.github/workflows` 时，第 8.12 步直接跳过
 
@@ -314,6 +293,8 @@ curl.exe -s https://api.github.com/repos/<YOU>/<REPO>/releases |
 
 `gh release create "$TAG" --repo "$GITHUB_REPOSITORY"` 会在目标仓库**自动创建同名 tag**（指向当前默认分支 HEAD 或 `--target` 指定提交）。所以"同步 tag"在镜像流程里是隐含完成的，不用额外写 `git tag` 或 `gh api` 动作。
 
+注意：这样建出来的 tag **指向的是 fork 默认分支当时的 HEAD**，未必等于上游那个 tag 指向的 commit；镜像的是附件文件本身，文件名与内容不变。要严格对齐 tag 指向，需要额外 `gh api .../git/refs` 操作或 `--target <upstream-tag-sha>`（一般用不到）。
+
 ### 8.18 上游改许可（relicense）时，fork 保持原样不动
 
 `macos-sysdata` 上游有 `chore: relicense to proprietary` 提交——即项目从开源转向专有许可。这类情况**不要**顺手改成自己的许可证：fork 的价值是"原样镜像"，改许可会让 fork 与原项目法律状态不一致。
@@ -328,7 +309,7 @@ curl.exe -s https://api.github.com/repos/<YOU>/<REPO>/releases |
 
 要点：
 
-1. 改名只影响 URL，**fork 关系保留**（页面仍显示 `forked from <upstream>`），`merge-upstream` 与每日同步不受影响。
+1. 改名只影响 URL，**fork 关系保留**（页面仍显示 `forked from <upstream>`），fork 网络与每日同步不受影响。
 2. `sync-upstream.yml` 里的 `UPSTREAM` 变量指向**上游全名**（`owner/repo`），与本仓库名无关，所以改名后无需改工作流。
 3. 旧 URL 会 301 跳转到新 URL，但本地 clone 的 `origin` 仍是旧地址；重命名后如要彻底干净，执行 `git remote set-url origin <新地址>`。
 4. `/fork` 页面默认把名字填成上游名，一旦与已有仓库冲突，页面会实时提示 `The repository <name> already exists on this account`。**看到这条提示不要点 Create fork**，先改名。
@@ -448,3 +429,28 @@ Workflow details could not be loaded. Try loading the workflow details again.
 先点 Retry 等按钮变绿；但即使按钮变绿、点下去转圈，也可能**一个 run 都没生成**（API 的 runs 列表里仍是旧记录）。此时本地用 PyYAML 解析 YAML 是有效的（`on` 在 PyYAML 1.1 里被读成 True 属正常），`actions/workflows` 里该 workflow 的 state 也是 active。
 
 结论：**手动触发失败不等于 workflow 坏了**。别反复点；直接等定时（UTC 03:17 = 北京 11:17）跑一次，用 runs API 核对结论。
+
+## 9. Licensing policy / 授权策略（默认非商用）
+
+用户对自己**原创**仓库的默认要求（当次没特别说明就按这个来）：
+
+- **允许**：他人拿去用、拿去改、也可以把改完的版本继续开源 / 再分发。
+- **禁止**：任何商业用途——出售、出租、许可、集成或捆绑进付费产品与服务、广告变现、付费下载、按次收费、代客部署收费、在公司内用于营利性经营。
+- **衍生同样禁止商用**：改过的版本也受同一约束，不能换个名字就拿去卖。
+- **保留声明**：再分发必须带 LICENSE 与版权声明，不得移除或改写。
+
+落地：在仓库根目录放 `LICENSE`（模板见 `references/noncommercial-license.txt`），README 末尾补一段中文说明。**不要**用 MIT / Apache-2.0 / BSD，它们明确允许商用，和需求相反。
+
+必须跟用户讲清的一句话：**「源码公开 + 禁止商用」严格来说不是 OSI 认可的开源许可，而是 source-available。** GitHub 的 About 会显示 `View license`，不是 `MIT license`。别让用户以为自己在用 OSI 开源证。
+
+边界：只对自己原创的仓库套这套策略。**fork 来的别人仓库一律保留上游 LICENSE**，改动上游许可属于侵权。
+## 10. Reporting back to the user / 输出给用户的汇报要点
+
+汇报只讲结论与证据，不写过程流水账：
+
+1. **仓库地址**：`https://github.com/<用户名>/<REPO>`（给可直接点的链接）。
+2. **走的是哪条路线**：fork 还是 import；若是 import，明确说出三条损失（不是 fork、无 Sync fork、无描述/话题）。
+3. **自动同步状态**：cron 表达式换算成当地时间的说明（`17 3 * * *` = 北京 11:17），以及那次 run 的日志结论（v2 看 `already up to date with upstream <sha>` 或 `chore(sync): align with upstream <sha>`）。
+4. **权限已改**：确认 Workflow permissions = Read and write，并说明这是必须步骤。
+5. **Release 附件**：搬迁了几个、文件名、SHA-256 是否与上游一致；未搬的说明原因。
+6. **遗留限制**（务必主动说明，不要让用户以为一劳永逸）：60 天无活动会被暂停、只同步一条分支、fork 里除 `.github/workflows/` 外的本地改动会被上游版本覆盖、上游的 workflow 配置不会同步过来、定时失败只发不带原因的邮件、fork 无法转私有。

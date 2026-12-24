@@ -83,8 +83,8 @@ Import 的优势：**完整 git 历史 + 携带 tag**，适合需要靠 tag 追�
 
 - **cron 用 UTC**：`17 3 * * *` = 每天 03:17 UTC = 北京时间 11:17。写成北京时间会偏移 8 小时。
 - **`@v7` 而不是 `@v4`**：`actions/checkout@v4` 依赖 Node 20，已被 GitHub 弃用，运行时会出黄色弃用警告；`@v7` 对应 Node 24。
-- **先判祖先再 merge**：脚本先跑 `git merge-base --is-ancestor upstream/main HEAD`，已是最新就 `exit 0`，避免产生空提交把仓库历史搅乱。
-- **不使用强推**：真实冲突时 workflow 会失败（红叉），不会覆盖任何内容，需要人工解决。
+- **快照对齐（v2，见 §8.21）**：`fetch --depth=1` 后 `read-tree -u --reset FETCH_HEAD`，把 `.github/workflows` 换回 fork 原来的，再 `commit` + `push`；无变化时 `git diff --cached --quiet` 直接退出，不产生空提交。
+- **不使用强推**：整棵树的提交是快进推送，不需要 force；`git push origin HEAD:main` 即可。
 - 同步只覆盖 `main` 分支；其他分支要复制该 step 并改 `ref` 与远程分支名。
 
 ### 5.1 仓库设置（必须先改，否则 push 必失败）
@@ -151,8 +151,8 @@ Fork 和 Import 都拿不到 Release 的**实际附件文件**，重传是唯一
 3. fork 关系（仅 Fork 路线）：出现 "forked from" 与 Sync fork 按钮。
 4. 工作流被识别：Actions 页左侧列表出现 "Sync fork with upstream"。
 5. 手动触发一次：Actions → 该工作流 → **Run workflow** → 绿色 Run workflow 按钮。首次成功耗时约 10 秒。
-6. 看日志而不是看图标：点进 run → 点 job `sync` → 展开 **Merge upstream main** → 必须看到 `Already up to date with upstream.`（首次同步时则应是 fast-forward 成功、无冲突）。
-7. 权限验证：日志里 `git push` 一段没有 403；若有 403，回 5.1 改 Workflow permissions 后重跑。
+6. 看日志而不是看图标：点进 run → 点 job `sync` → 展开 **Align repo with upstream (keep fork workflows)** → 必须看到 `already up to date with upstream <sha>` 或 `chore(sync): align with upstream <sha>` 提交成功。
+7. 权限验证：日志里 `git push` 一段没有 403/422；若出现 `Refusing to allow a GitHub App to create or update workflow`，说明用的还是旧模板或 `.github/workflows` 没恢复成 fork 版本（见 §8.21）。
 8. 附件验证：Releases 页的 assets 数量与上游一致，`Get-FileHash` 结果与上游页面 SHA-256 一致。
 
 ## 8. Common pitfalls / 常见坑
@@ -345,42 +345,106 @@ curl.exe -s https://api.github.com/repos/<YOU>/<REPO>/releases |
 
 排查口诀：**"点了没反应" 90% 是坐标错，不是 GitHub 故障**。先验证是否有运次生成（刷新列表或看 API），再考虑别的原因。
 
-### 8.21 `git push` 同步会被 `.github/workflows/*` 挡住 —— 改用服务端 merge-upstream
+### 8.21 push 和 merge-upstream 都会被 workflow 权限挡住 —— 用 read-tree 快照对齐（v2，已实测）
 
-**实测故障**：PowerToys fork 的定时同步失败，日志为
+**实测故障 1（git push）**：PowerToys fork 的定时同步失败，日志为
 
 ```
 ! [remote rejected] main -> main
   (refusing to allow a GitHub App to create or update workflow
    `.github/workflows/dependency-review.yml` without `workflows` permission)
-error: failed to push some refs to 'https://github.com/<you>/<repo>'
 ```
 
-原因：`GITHUB_TOKEN` 是安装令牌，**没有 `workflows` 权限**，任何包含 `.github/workflows/` 变更的 push 都会被服务端拒绝。上游越活跃（如 PowerToys 经常改自己的 CI），这个坑越早踩到。
+**实测故障 2（merge-upstream 也不行）**：把方案换成服务端 `merge-upstream` 之后，只要上游那一次改动碰了 `.github/workflows/*`，同一道权限检查会再次挡住，日志为
 
-> 注意：`permissions:` 里写 `workflows: write` 是无效的，GITHUB_TOKEN 根本没有这个 scope，不要浪费时间。
+```
+merge-upstream output: {"message":"Refusing to allow a GitHub App to create or update workflow `.github/workflows/ci.yml` without `workflows` permission","status":"422"}
+::error::upstream merge failed
+```
 
-**正确做法：用 `merge-upstream` 服务端合并**，它由 GitHub 内部执行，绕开 push 限制：
+也就是说：**能不能同步，取决于上游这次改动有没有碰 workflow 文件，而不是你用 push 还是 merge-upstream**。不要以为换了 API 就一劳永逸——PowerToys、agent-desktop 都先绿过几天，等上游动了 CI 文件又红回来。
+
+> 注意：`permissions:` 里写 `workflows: write` 是无效的，`GITHUB_TOKEN` 根本没有这个 scope，不要浪费时间。
+
+**真正的解法（v2）：快照对齐 + 保留 fork 自己的 `.github/workflows` 目录，再 push。**
+
+思路：工作区/索引直接换成上游快照，然后把 `.github/workflows` 整个目录换回 fork 原来的。这样提交的 diff 里**永远不出现 workflow 文件** → `GITHUB_TOKEN` 可以正常 push，代码与 Release 全量对齐上游。
 
 ```yaml
-      - name: Merge upstream main (server-side API)
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      - name: Checkout fork
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Align repo with upstream (keep fork workflows)
         run: |
-          set -o pipefail
-          OUT=$(gh api -X POST "repos/${GITHUB_REPOSITORY}/merge-upstream" -f branch=main 2>&1) && {
-            echo "merge-upstream OK:"; echo "$OUT"; exit 0
-          }
-          echo "merge-upstream 失败输出: $OUT"
-          if echo "$OUT" | grep -qi "already up to date"; then
-            echo "已是最新，视为成功"; exit 0
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git remote add upstream https://github.com/<OWNER>/<REPO>.git
+          git fetch --depth=1 upstream main
+          BEFORE=$(git rev-parse HEAD)
+          UPSTREAM_SHA=$(git rev-parse FETCH_HEAD)
+          git read-tree -u --reset FETCH_HEAD
+          rm -rf .github/workflows
+          git checkout "$BEFORE" -- .github/workflows 2>/dev/null || true
+          git add -A
+          if git diff --cached --quiet; then
+            echo "already up to date with upstream $UPSTREAM_SHA"
+            exit 0
           fi
-          echo "::error::服务端合并失败"; exit 1
+          git commit -m "chore(sync): align with upstream ${UPSTREAM_SHA:0:7}"
+          git push origin HEAD:main
 ```
 
 要点：
 
-1. **不要**再写 `git remote add upstream / git fetch / git merge / git push` —— 只要上游改过 workflow 文件就必然失败。
-2. `merge-upstream` 返回 409/422 时多半是"already up to date"或真冲突，必须先 grep 判断，否则会把正常情况当失败。
-3. 该接口**有频率限制**（约每分钟一次），高频手动触发会拿到 429。
-4. 若确实必须走 git push（例如要在 fork 里保留自己的 workflow 改动），只能换成带 `workflow` scope 的 PAT 存为 secret，`GITHUB_TOKEN` 无法替代。
+1. **fetch 用 `--depth=1`**，不需要整段历史；`read-tree -u --reset FETCH_HEAD` 会把索引和工作区都换成上游快照（上游已删除的文件也会被删）。
+2. `rm -rf .github/workflows` 之后 `git checkout "$BEFORE" -- .github/workflows`：既恢复 fork 自己的 workflow，也把上游新增的 workflow 文件从索引里去掉（后面的 `git add -A` 会把它们记为删除）。最终树里 `.github/workflows` 与 fork 之前**逐字节一致**。
+3. `git commit` 的 diff 只包含非 workflow 文件；`git push origin HEAD:main` 是快进推送，不需要 force。
+4. 代价：上游的 workflow 配置不会跟过来（fork 保留旧版）。对镜像用途没影响；上游新加的 workflow 不会出现在 fork 里。
+5. **对已经分叉很深的 fork 也适用**（agent-desktop 实测 ahead 5 / behind 125，直接对齐成功）；旧法 `git merge` 在这种仓库上还会冲突。
+6. 模板见 `references/sync-upstream.yml`（已是 v2）。2026-12 已把 11 个 fork 全部换成这一版（PowerToys、agent-desktop、LiveContainer、apple-music-downloader、crossdesk、Filee、GeZi-downloader、LiquidMorphFree、ui-moments、macos-sysdata、emilkowalski-skills、mattpocock-skills）。
+
+### 8.22 网页编辑器粘贴会破坏缩进 —— 用 Upload files 进目录，或真粘贴
+
+实测在 GitHub 的 CodeMirror 编辑器里，通过自动化键盘 / UIA 注入多行 YAML 时，内容会被编辑器重排：**每行的前导缩进跑到上一行行尾、空行被吞**。看起来像这样：
+
+```
+on:  
+schedule:
+    - cron: "17 3 * * *"   
+workflow_dispatch:
+permissions:  
+contents: write
+```
+
+文件在编辑器里看着"有内容"，但 YAML 结构已经坏了（Actions 会报 Invalid workflow file）。检查时**不能只看 UIA 的 `value`**（CM6 的 UIA 文本也可能失真），要看截图。
+
+可靠做法：
+
+1. 本地先把文件命名为 `sync-upstream.yml`（缩进正确、UTF-8 无 BOM）。
+2. 打开 `https://github.com/<user>/<repo>/upload/main/.github/workflows` —— **URL 末尾可以带目录路径**，文件会落进该目录，不是仓库根。
+3. `Choose your files` → 文件对话框的「文件名」框直接粘贴完整本地路径 → Enter → 页面出现文件名 → `Commit changes`。整条路径不经过编辑器，缩进 100% 保留。
+4. 如果已经存在同名文件：上传同名文件会被当成**修改**提交（实测成功）。
+5. 另一种方法：桌面级**真粘贴**（先用 PowerShell `Set-Clipboard` 设内容，再发系统热键 Ctrl+V）在编辑页能保留缩进；但截图/UI 工具会把剪贴板换成图片，两步之间要重新设一次。
+
+### 8.23 核对提交别用 contents API 的首次返回
+
+`GET /repos/<o>/<r>/contents/<path>` 在 commit 之后**可能持续约 1 分钟返回旧内容（旧 size/sha）**，让人误以为提交失败。正确姿势：
+
+- 用 `GET /repos/<o>/<r>/commits?per_page=1` 看有没有新提交，或 `GET /commits/<sha>` 看 `files[].patch`；
+- 或者读 `raw.githubusercontent.com/<o>/<r>/<branch>/<path>?nocache=<ticks>`；
+- 别把「contents API 还是旧的」当成「没提交上」，然后重复提交一坨。
+
+### 8.24 "Workflow details could not be loaded" —— 手动 Run workflow 可能根本发不出去
+
+手动点 **Run workflow** 时弹窗若显示：
+
+```
+Workflow details could not be loaded. Try loading the workflow details again.
+```
+
+先点 Retry 等按钮变绿；但即使按钮变绿、点下去转圈，也可能**一个 run 都没生成**（API 的 runs 列表里仍是旧记录）。此时本地用 PyYAML 解析 YAML 是有效的（`on` 在 PyYAML 1.1 里被读成 True 属正常），`actions/workflows` 里该 workflow 的 state 也是 active。
+
+结论：**手动触发失败不等于 workflow 坏了**。别反复点；直接等定时（UTC 03:17 = 北京 11:17）跑一次，用 runs API 核对结论。

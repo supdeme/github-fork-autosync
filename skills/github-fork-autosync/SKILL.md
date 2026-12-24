@@ -404,7 +404,7 @@ merge-upstream output: {"message":"Refusing to allow a GitHub App to create or u
 3. `git commit` 的 diff 只包含非 workflow 文件；`git push origin HEAD:main` 是快进推送，不需要 force。
 4. 代价：上游的 workflow 配置不会跟过来（fork 保留旧版）。对镜像用途没影响；上游新加的 workflow 不会出现在 fork 里。
 5. **对已经分叉很深的 fork 也适用**（agent-desktop 实测 ahead 5 / behind 125，直接对齐成功）；旧法 `git merge` 在这种仓库上还会冲突。
-6. 模板见 `references/sync-upstream.yml`（已是 v2）。2026-12 已把 11 个 fork 全部换成这一版（PowerToys、agent-desktop、LiveContainer、apple-music-downloader、crossdesk、Filee、GeZi-downloader、LiquidMorphFree、ui-moments、macos-sysdata、emilkowalski-skills、mattpocock-skills）。
+6. 模板见 `references/sync-upstream.yml`（已是 v2）。2026-12 已把 12 个 fork 全部换成这一版（PowerToys、agent-desktop、LiveContainer、apple-music-downloader、crossdesk、Filee、GeZi-downloader、LiquidMorphFree、ui-moments、macos-sysdata、emilkowalski-skills、mattpocock-skills）。另有 `supdeme/clash`（原 Dreamacro/clash 经存档校验的镜像 fork）**未配同步**——上游 2023-09 后已冻结，加了只会空转。
 
 ### 8.22 网页编辑器粘贴会破坏缩进 —— 用 Upload files 进目录，或真粘贴
 

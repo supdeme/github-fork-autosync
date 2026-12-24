@@ -94,21 +94,28 @@ jobs:
       - name: Checkout fork
         uses: actions/checkout@v7
         with:
-          ref: main
           fetch-depth: 0
-      - name: Merge upstream main
+      - name: Align repo with upstream (keep fork workflows)
         run: |
+          set -euo pipefail
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git remote add upstream https://github.com/<OWNER>/<REPO>.git || true
-          git fetch upstream main
-          if git merge-base --is-ancestor upstream/main HEAD; then
-            echo "Already up to date with upstream."
+          git remote add upstream https://github.com/<OWNER>/<REPO>.git
+          git fetch --depth=1 upstream main
+          BEFORE=$(git rev-parse HEAD)
+          UPSTREAM_SHA=$(git rev-parse FETCH_HEAD)
+          git read-tree -u --reset FETCH_HEAD
+          rm -rf .github/workflows
+          git checkout "$BEFORE" -- .github/workflows 2>/dev/null || true
+          git add -A
+          if git diff --cached --quiet; then
+            echo "already up to date with upstream $UPSTREAM_SHA"
             exit 0
           fi
-          git merge --no-edit upstream/main
-          git push origin main
+          git commit -m "chore(sync): align with upstream ${UPSTREAM_SHA:0:7}"
+          git push origin HEAD:main
 ```
+
 
 4. **粘贴后必须改两处**，都在倒数第 11 行那一句里：
 
@@ -133,8 +140,9 @@ jobs:
 **如果不对怎么办**：
 
 - Actions 里没有这个工作流：检查文件路径是不是 `.github/workflows/sync-upstream.yml`，后缀是不是 `.yml`。
-- Actions 报 "Invalid workflow file"：粘贴时缩进被破坏了（YAML 靠空格对齐，不能用 Tab）。删掉文件重新粘一次，从 `name:` 开始整段复制。
-- 编辑区提示不能直接创建：改用 **Upload files** 上传本地同名文件也可以，效果一样。
+- Actions 报 "Invalid workflow file"：粘贴时缩进被破坏了（YAML 靠空格对齐，不能用 Tab）。网页编辑器粘贴多行 YAML 时可能把缩进挤到上一行行尾，推荐直接在本地写好 `sync-upstream.yml`，打开 `https://github.com/<你>/<仓库>/upload/main/.github/workflows`（URL 末尾带目录）用 **Choose your files** 上传——这条路不经过编辑器，缩进不会坏。
+- 编辑区提示不能直接创建：同上，改用 **Upload files**。
+- 这个同步脚本已改成"快照对齐"版（2026-12 起）：用上游整棵树覆盖，但保留你自己的 `.github/workflows` 目录，所以上游改 CI 文件时也不会再被权限挡住。细节见 SKILL.md §8.21。
 
 **关于执行时间**：`17 3 * * *` 是 UTC 时间每天 03:17，等于**北京时间每天 11:17**。想换时间就改这两个数字，注意 GitHub 用 UTC，不是本地时间。
 

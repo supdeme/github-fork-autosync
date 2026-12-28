@@ -47,6 +47,7 @@ def load_mirror_module() -> types.ModuleType:
             "TARGET_REPOSITORY": "me/demo",
             "DEFAULT_BRANCH": "main",
             "INCLUDE_PRERELEASES": "true",
+            "MAX_RELEASE_BYTES": "0",
         },
         clear=False,
     ):
@@ -63,6 +64,7 @@ class WorkflowStructureTests(unittest.TestCase):
         self.assertEqual(text.count("<OWNER>/<REPO>"), 1)
         self.assertEqual(text.count("<DEFAULT_BRANCH>"), 1)
         self.assertEqual(text.count("<INCLUDE_PRERELEASES>"), 1)
+        self.assertEqual(text.count("<MAX_RELEASE_BYTES>"), 1)
         self.assertNotIn("<REPO>", text.replace("<OWNER>/<REPO>", ""))
 
     def test_reliability_controls_exist(self) -> None:
@@ -73,6 +75,8 @@ class WorkflowStructureTests(unittest.TestCase):
         self.assertIn("fetch-depth: 1", text)
         self.assertIn("contents: write", text)
         self.assertNotIn("secrets.GITHUB_TOKEN", text)
+        self.assertIn("github-fork-autosync-version: __VERSION__", text)
+        self.assertIn("MAX_RELEASE_BYTES 的占位符", text)
         self.assertIn("actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1", text)
         self.assertNotIn("actions/checkout@v7", text)
         self.assertIn('"${UPSTREAM,,}" == "${GITHUB_REPOSITORY,,}"', text)
@@ -146,6 +150,7 @@ class FakeGitHub:
         self.hide_created_release_reads = 0
         self.hidden_release_reads = 0
         self.change_upstream_after_download = False
+        self.recent_release_errors = 0
         self.calls: list[tuple[str, ...]] = []
         self.upload_calls = 0
         self.uploads: list[dict[str, object]] = []
@@ -204,6 +209,9 @@ class FakeGitHub:
         if rest[:2] == ("api", "repos/upstream/demo/releases/101"):
             return self.ok(json.dumps(self.upstream_release))
         if rest[:2] == ("api", "repos/me/demo/releases?per_page=100"):
+            if self.recent_release_errors > 0:
+                self.recent_release_errors -= 1
+                return self.fail("gh: Bad Gateway (HTTP 502)")
             if self.hidden_release_reads > 0:
                 self.hidden_release_reads -= 1
                 return self.ok("[]")
@@ -424,6 +432,15 @@ class ReleaseFlowTests(unittest.TestCase):
         self.assertIn("目标 Release 暂未出现在列表中", stdout)
         self.assertIn("mirror verified", stdout)
 
+    def test_draft_creation_tolerates_transient_polling_error(self) -> None:
+        fake = FakeGitHub()
+        fake.recent_release_errors = 1
+        fake.hide_created_release_reads = 1
+        code, stdout, stderr = self.invoke(fake)
+        self.assertEqual(code, 0, stderr)
+        self.assertIn("查询目标 Release 暂时失败", stdout)
+        self.assertIn("mirror verified", stdout)
+
     def test_legacy_published_mirror_only_adds_missing_manifest(self) -> None:
         fake = FakeGitHub()
         existing_assets = [
@@ -607,6 +624,14 @@ class ReleaseFlowTests(unittest.TestCase):
             code, stdout, stderr = self.invoke(fake)
         self.assertEqual(code, 1)
         self.assertIn("runner 可用磁盘不足", stderr)
+        self.assertFalse(any(call[1:3] == ("release", "download") for call in fake.calls))
+
+    def test_configured_release_size_limit_stops_before_download(self) -> None:
+        fake = FakeGitHub()
+        self.environment["MAX_RELEASE_BYTES"] = "1"
+        code, stdout, stderr = self.invoke(fake)
+        self.assertEqual(code, 1)
+        self.assertIn("超过 MAX_RELEASE_BYTES=1 上限", stderr)
         self.assertFalse(any(call[1:3] == ("release", "download") for call in fake.calls))
 
 

@@ -4,14 +4,17 @@
 
 ## 配置与工作流注册
 
-- `请先把 UPSTREAM、DEFAULT_BRANCH 和 INCLUDE_PRERELEASES 的占位符替换为真实值`：用脚本重新生成，或把三处 `<...>` 换成真实配置，尖括号一起删掉。
+- `请先把 UPSTREAM、DEFAULT_BRANCH、INCLUDE_PRERELEASES 和 MAX_RELEASE_BYTES 的占位符替换为真实值`：用脚本重新生成，或把四处 `<...>` 换成真实配置，尖括号一起删掉。
 - `UPSTREAM 必须为 owner/repo 格式`：不要写完整 URL、自己的 Fork 或多余斜杠。
 - `UPSTREAM 不能指向当前 Fork 仓库自身`：把配置改回真正的上游；不要通过关闭检查绕过。
 - `INCLUDE_PRERELEASES 只能是 true 或 false`：只填写小写布尔字符串 `"true"`（包含预发布版）或 `"false"`（只选稳定版）。
+- `MAX_RELEASE_BYTES 必须是非负整数`：填 `0` 表示不限制，或填字节数上限；不要写单位、负数或小数。
 - `分支名不能包含 GitHub Actions 表达式标记` 或 `分支名不是合法的 Git 引用`：使用 `fork_autosync.py install/render` 重新生成，不要手工放宽校验或把 `${{...}}` 写进配置。
 - Actions 左侧没有工作流：确认文件路径是 `.github/workflows/sync-upstream.yml`，且文件在 Fork 默认分支上。
 - YAML 报无效：优先用 `scripts/fork_autosync.py install` 生成；手工粘贴若破坏缩进，用上传文件而不是网页编辑器键盘注入。
 - `# Upstream-URL: __UPSTREAM_URL__` 仍存在：手工安装时把整行替换为 `# Upstream-URL: https://github.com/owner/repo`，或用 `fork_autosync.py render/install` 重新生成。
+- `github-fork-autosync-version: __VERSION__` 仍存在：手工安装时替换为当前版本，例如 `2.3.0`；或用脚本重新渲染。
+- `目标目录不是 Git 仓库`：确认 `--repo` 指向 Fork 的 checkout，不要指向空目录；只生成/覆盖文件时可显式加 `--skip-git-check`。
 - 上游默认分支不是 `main`：改 `DEFAULT_BRANCH`；如果 Fork 默认分支不同，确保默认分支也有同一份工作流文件以完成注册。
 
 ## 源码同步
@@ -30,6 +33,7 @@
 - `created draft mirror release` 后失败：保留草稿，修复网络/额度问题后重跑；工作流会找到同一标签继续上传。
 - `创建草稿返回错误，但目标 Release 已存在`：这是对“服务端已创建、响应丢失”的自动恢复，继续查看后续附件校验结果即可。
 - `目标 Release 暂未出现在列表中`：GitHub 列表 API 的最终一致性延迟。工作流会以 2、4、8 秒递增间隔最多重查 6 次；只要 Release 随后可见就会继续，不要因首次查询为空而手工重复创建。
+- `查询目标 Release 暂时失败`：轮询窗口内出现临时网络错误或 5xx，工作流会继续重试；连续耗尽重试才失败。
 - `创建草稿返回错误后，目标 Release 已被发布或状态发生变化` 或 `创建草稿后目标 Release 已不再是草稿`：草稿在恢复窗口内被发布。重新运行工作流，让已发布镜像走无损校验和增量补齐，不要手工回退到覆盖上传。
 - `拒绝不安全的 Release 标签`：上游标签以 `-` 开头或含控制字符。不要通过拼接 `gh` 参数绕过，应停止镜像并人工审查上游。
 - `缺少自动镜像标题标记；拒绝接管`：目标仓库已有同 tag 的人工 Release。先确认归属并改名或清理；不要手动加上镜像标记来骗过检查。
@@ -39,6 +43,8 @@
 - `已发布镜像与上游不一致，拒绝使用 --clobber 自动覆盖`：已有附件大小、状态或哈希异常。保留现场并人工比对，必要时发布一个全新的修正镜像。
 - `上游 Release 在下载期间发生变化`：下载前后读取到的 Release/附件 ID、大小、状态或 digest 不同。直接重跑即可；不要删除已下载临时目录或复用旧 manifest，工作流会重新获取一致快照。
 - `runner 可用磁盘不足`：附件总量加 256 MiB 安全预留超过 runner 可用空间。换用更大 runner、减少单个 Release 附件，或在下载前人工评估；不要删除安全预留后硬跑。
+- `超过 MAX_RELEASE_BYTES=... 上限`：这是配置的显式容量策略，不是下载损坏。调高上限或保持跳过；不要通过删除附件绕过。
+- `GitHub PATCH 响应未确认 prerelease 状态`：更新 channel 元数据的响应与预期不一致。检查 Release 当前 prerelease 标记后重跑，不要仅凭旧列表判断 PATCH 未生效。
 - `updated published mirror release metadata`：附件校验通过后已把已发布镜像的 `prerelease` / `make_latest` 同步到上游状态，这是正常的元数据修复。
 - `上传后校验失败，保留草稿等待重试`：远端附件不齐、大小/digest 不符或 API 未返回 digest。不要手动点发布；重跑允许幂等覆盖。
 - `存在非镜像附件`：镜像 Release 里有上游清单之外的文件。工作流不会删除它；让用户决定删除额外文件或改用手工维护的 Release。
@@ -62,6 +68,12 @@
 - 该命令只接受已知旧后缀 `（镜像备份）`、`(mirror)`，并要求旧标题匹配上游标题、上游仓库名或目标仓库名，Release 说明包含上游 `owner/repo` 与镜像来源词。
 - 它要求上游附件全部存在、大小一致、可用的 digest 一致，且目标没有除 `fork-autosync-manifest.json` 外的额外附件；草稿、人工 Release、缺附件或摘要异常都会被拒绝。
 - 校验通过并人工确认 dry-run 输出后加 `--apply`。命令只 PATCH 标题，不改附件、说明、tag 或发布状态。
+- `scan-legacy-titles --repo owner/repo` 只读列出整个仓库的 current / migratable / blocked；支持 `--json`。
+
+## 版本巡检
+
+- `fork_autosync.py --version` 与工作流头部版本应一致；旧工作流没有该标记时会显示为 `missing_or_legacy`。
+- `check-updates --owner <账号>` 只读扫描所有 Fork；退出码 1 表示至少一个仓库缺失或落后，不代表命令执行失败。
 
 ## 验收 API 提示
 

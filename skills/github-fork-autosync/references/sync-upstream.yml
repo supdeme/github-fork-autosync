@@ -1,6 +1,7 @@
 # 复制到 Fork 仓库的 .github/workflows/sync-upstream.yml。
-# 优先用 scripts/fork_autosync.py render/install 生成；手工安装时改 env 三项并替换下方 Upstream-URL。
+# 优先用 scripts/fork_autosync.py render/install 生成；手工安装时改 env 四项并替换 Upstream-URL/version。
 # Upstream-URL: __UPSTREAM_URL__
+# github-fork-autosync-version: __VERSION__
 name: Sync fork with upstream
 
 on:
@@ -24,13 +25,14 @@ jobs:
       UPSTREAM: <OWNER>/<REPO>
       DEFAULT_BRANCH: <DEFAULT_BRANCH>
       INCLUDE_PRERELEASES: <INCLUDE_PRERELEASES>
+      MAX_RELEASE_BYTES: <MAX_RELEASE_BYTES>
     steps:
       - name: Validate configuration
         shell: bash
         run: |
           set -euo pipefail
-          if [[ "$UPSTREAM" == *"<"* || "$DEFAULT_BRANCH" == *"<"* || "$INCLUDE_PRERELEASES" == *"<"* ]]; then
-            echo "::error::请先把 UPSTREAM、DEFAULT_BRANCH 和 INCLUDE_PRERELEASES 的占位符替换为真实值"
+          if [[ "$UPSTREAM" == *"<"* || "$DEFAULT_BRANCH" == *"<"* || "$INCLUDE_PRERELEASES" == *"<"* || "$MAX_RELEASE_BYTES" == *"<"* ]]; then
+            echo "::error::请先把 UPSTREAM、DEFAULT_BRANCH、INCLUDE_PRERELEASES 和 MAX_RELEASE_BYTES 的占位符替换为真实值"
             exit 1
           fi
           if [[ ! "$UPSTREAM" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]]; then
@@ -47,6 +49,10 @@ jobs:
           fi
           if [[ "$INCLUDE_PRERELEASES" != "true" && "$INCLUDE_PRERELEASES" != "false" ]]; then
             echo "::error::INCLUDE_PRERELEASES 只能是 true 或 false"
+            exit 1
+          fi
+          if [[ ! "$MAX_RELEASE_BYTES" =~ ^[0-9]+$ ]]; then
+            echo "::error::MAX_RELEASE_BYTES 必须是非负整数"
             exit 1
           fi
 
@@ -208,14 +214,28 @@ jobs:
           def wait_for_release(tag, attempts=6):
               """创建草稿后等待最近一页可见，避免把短暂列表延迟误判为创建失败。"""
               delay = 2
+              last_error = None
               for attempt in range(1, attempts + 1):
-                  release = find_recent_release(TARGET, tag)
+                  try:
+                      release = find_recent_release(TARGET, tag)
+                      last_error = None
+                  except CommandError as error:
+                      release = None
+                      last_error = error
                   if release is not None:
                       return release
                   if attempt < attempts:
-                      print(f"目标 Release 暂未出现在列表中，{delay} 秒后重查（{attempt}/{attempts}）")
+                      if last_error is not None:
+                          print(
+                              f"查询目标 Release 暂时失败，{delay} 秒后重查"
+                              f"（{attempt}/{attempts}）：{last_error}"
+                          )
+                      else:
+                          print(f"目标 Release 暂未出现在列表中，{delay} 秒后重查（{attempt}/{attempts}）")
                       time.sleep(delay)
                       delay = min(delay * 2, 8)
+              if last_error is not None:
+                  raise last_error
               return None
 
 
@@ -387,6 +407,10 @@ jobs:
                   include_prereleases = os.environ.get("INCLUDE_PRERELEASES", "true").lower()
                   if include_prereleases not in ("true", "false"):
                       raise CommandError("INCLUDE_PRERELEASES 只能是 true 或 false")
+                  max_release_raw = os.environ.get("MAX_RELEASE_BYTES", "0")
+                  if not max_release_raw.isdigit():
+                      raise CommandError("MAX_RELEASE_BYTES 必须是非负整数")
+                  max_release_bytes = int(max_release_raw)
                   if include_prereleases == "true":
                       candidates = gh_json("api", f"repos/{UPSTREAM}/releases?per_page=1")
                   else:
@@ -430,6 +454,10 @@ jobs:
                       upstream_names.add(name)
                       total_asset_bytes += size
                   print(f"upstream latest published release: {tag} ({len(upstream_assets)} assets)")
+                  if max_release_bytes and total_asset_bytes > max_release_bytes:
+                      raise CommandError(
+                          f"上游附件总量 {total_asset_bytes} 字节超过 MAX_RELEASE_BYTES={max_release_bytes} 上限"
+                      )
 
                   # 2. 下载上游附件并计算 SHA-256。若上游提供了 digest，必须与本地计算结果一致。
                   stage = work / "upstream-assets"
@@ -694,7 +722,7 @@ jobs:
                   if not problems:
                       is_prerelease = bool(upstream_release.get("prerelease"))
                       if bool(existing.get("prerelease")) != is_prerelease:
-                          gh(
+                          patch_output = gh(
                               "api",
                               "--method",
                               "PATCH",
@@ -704,9 +732,12 @@ jobs:
                               "-f",
                               "make_latest=" + ("false" if is_prerelease else "true"),
                           )
-                          existing = find_release(TARGET, tag)
-                          if bool(existing.get("prerelease")) != is_prerelease:
-                              problems.append("发布后 prerelease 状态未同步到上游")
+                          try:
+                              patched_release = json.loads(patch_output)
+                          except json.JSONDecodeError:
+                              patched_release = {}
+                          if bool(patched_release.get("prerelease")) != is_prerelease:
+                              problems.append("GitHub PATCH 响应未确认 prerelease 状态已同步到上游")
                           else:
                               print(f"updated published mirror release metadata: {tag}")
                   if problems:

@@ -1,5 +1,17 @@
 # 变更记录
 
+## v2.3.0
+
+- 工作流头部写入 `github-fork-autosync-version`，CLI 新增 `--version` 与 `check-updates --owner`，统一版本常量并检测缺失/旧版 Fork。
+- 新增只读 `scan-legacy-titles --repo`，批量列出 current / migratable / blocked 旧 Release 标题与原因，支持 JSON。
+- 草稿等待期间的临时网络错误和 5xx 不再立即终止，会继续使用剩余轮询窗口；最终失败才抛出最后一次错误。
+- prerelease / make_latest 同步直接校验 GitHub PATCH 响应，不再立即依赖最终一致性的列表读取。
+- 新增 `MAX_RELEASE_BYTES` 配置与 `--max-release-bytes` 参数，0 表示不限；超过上限时在下载前失败。
+- `install` 默认确认目标目录是 Git 仓库并打印当前分支；纯文件目录可加 `--skip-git-check`。
+- 文档明确历史镜像默认永久保留、不会自动删除，观察到的版本集合可能不连续。
+- 手动模板说明补充第四个 env 配置和版本占位符。
+- 测试扩充到 46 项，新增版本标记、CLI 版本、Git 仓库预检、容量上限和轮询瞬时错误恢复。
+
 ## v2.2.0
 
 - 预检与排错手册补充：本机 `gh` 必须有 `workflow` scope；公共 Fork 可能被 GitHub 以独立开关禁用整个 Actions，即使 permissions API 仍返回 enabled，网页需要仓库所有者显式重新启用。

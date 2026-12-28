@@ -1,4 +1,4 @@
-# GitHub Fork 自动同步器 v2.2.0
+# GitHub Fork 自动同步器 v2.3.0
 
 把别人的 GitHub 仓库复制到自己账号下，每天跟随上游默认分支，并把上游最新一个已发布 Release 的附件原样备份到自己仓库。
 
@@ -53,6 +53,8 @@ python scripts/fork_autosync.py install `
 
 默认会镜像最新一个已发布 Release，包括 prerelease。若只想跟随最新稳定版，在 `install` 或 `render` 后加 `--stable-only`。
 
+需要限制单个 Release 的附件总量时，可加 `--max-release-bytes <字节数>`；默认 `0` 表示不限制。`install` 默认要求目标目录是 Git 仓库并打印当前分支，纯文件渲染或特殊目录可加 `--skip-git-check`。
+
 只想生成文件内容可以执行：
 
 ```powershell
@@ -67,12 +69,13 @@ python scripts/fork_autosync.py render --upstream 原作者/原仓库 --branch m
 .github/workflows/sync-upstream.yml
 ```
 
-模板只要求替换三个配置值：
+模板只要求替换四个配置值：
 
 ```yaml
 UPSTREAM: <OWNER>/<REPO>       # 改成上游的 原作者/原仓库
 DEFAULT_BRANCH: <DEFAULT_BRANCH>  # 一般是 main，也可能是 master
 INCLUDE_PRERELEASES: "true"     # false 时只选最新稳定版，跳过 prerelease
+MAX_RELEASE_BYTES: 0            # 0 不限制；否则超过附件总量上限就提前失败
 ```
 
 还要把文件头部的原库地址占位符替换为真实地址：
@@ -82,6 +85,12 @@ INCLUDE_PRERELEASES: "true"     # false 时只选最新稳定版，跳过 prerel
 ```
 
 使用 `fork_autosync.py render/install` 时该行会自动生成，无需手工修改。
+
+同时把版本占位符替换为当前 skill 版本：
+
+```yaml
+# github-fork-autosync-version: 2.3.0
+```
 
 不要填自己的用户名作为 `UPSTREAM`，否则会同步自己。文件名必须是 `.yml` 或 `.yaml`；GitHub Actions 只识别默认分支上的工作流配置。
 
@@ -143,6 +152,7 @@ GitHub 还会在部分公共 Fork 上自动禁用整个 Actions，并在页面�
 - 上传后远端没有返回可核对的 digest：任务不放行草稿发布；已发布镜像允许旧附件缺少 API digest，并在最终验收时回读全部附件计算 SHA-256。
 - 网络操作只对幂等步骤做有限次重试；创建草稿命令报错后会按 tag 回查，若服务端其实已经创建则继续核对附件。
 - GitHub 创建草稿后可能短暂查不到新 Release：工作流会以 2、4、8 秒递增间隔只读取最近一页 Release（`per_page=100`），最多 6 次，不再分页读取全部历史。GitHub 的按 tag 查询接口不会返回草稿，因此不能用于这一场景。
+- 草稿等待过程中遇到临时网络错误或 5xx 不会立即失败，而是继续利用剩余轮询窗口；最终仍失败才结束任务。
 - 下载前后会重新读取上游 Release 与附件快照；标签、Release ID、附件 ID、大小、状态或 digest 发生变化时任务失败重跑，避免把两次不同快照拼在一起。
 - 下载前检查附件总大小与 runner 可用空间，并额外预留 256 MiB；磁盘不足时在产生大额下载前失败。
 - 上游标签以 `-` 开头或包含控制字符时任务直接失败，所有 `gh` 位置参数都放在 `--` 之后，避免被解析成命令行选项。
@@ -162,12 +172,32 @@ python scripts/fork_autosync.py migrate-release-title `
 
 命令默认只做 dry-run。它会读取目标 Fork 的 `parent` 作为上游，验证旧标题属于已知镜像格式、Release 说明包含原库地址和镜像来源、上游附件全部存在且名称、大小、可用 digest 一致，并拒绝额外附件、草稿和人工 Release。确认输出无误后加 `--apply` 才会 PATCH 标题；附件、说明和发布状态都不会修改。非 Fork 或 `parent` 丢失时可显式传入 `--upstream owner/repo`。
 
+批量查看一个 Fork 的全部旧 Release：
+
+```powershell
+python scripts/fork_autosync.py scan-legacy-titles --repo supdeme/example
+```
+
+该命令只读，输出 `current`、`migratable`、`blocked` 及原因；支持 `--json`。
+
+## 版本检查与批量升级
+
+每个生成的工作流头部都有 `# github-fork-autosync-version: <版本>`。CLI 版本与工作流版本使用同一常量：
+
+```powershell
+python scripts/fork_autosync.py --version
+python scripts/fork_autosync.py check-updates --owner supdeme
+```
+
+`check-updates` 会枚举该账号的 Fork，读取默认分支中的同步工作流，报告 `current`、`outdated`、`newer_than_cli` 或 `missing_or_legacy`；有旧版或缺失时退出码为 1，适合放进升级巡检脚本。支持 `--json`。升级时用新版脚本重新 `render`，检查 diff 后提交即可。
+
 ## 长期限制
 
 - **只同步一个分支。** 要同步其他分支，可复制 job，分别改 `DEFAULT_BRANCH` 和提交范围；当前模板没有多分支矩阵。
 - **不是完整历史归档。** 运行使用 `--depth=1` 取得上游当前树，再在 Fork 里生成同步提交，不会把每个上游 commit 原样拉进提交图。
 - **会覆盖本地改动。** 需要定制的代码请放到独立分支或仓库；Fork 的 `.github/workflows/` 会被保留，但上游对 workflow 的更新不会同步过来。
 - **旧 Release 不会自动补。** 这是“最新版可下载”方案，不是全部历史版本归档服务。
+- **历史镜像默认永久保留。** 每次发现新 Release 会新增镜像，旧镜像不会被自动删除，所以“观察到的版本集合”可能不连续；如果只想保留最近 N 个版本，需要人工或后续独立清理策略。
 - **公共仓库长期无活动后定时任务可能暂停。** GitHub 对连续 60 天无提交活动的公开仓库可能停用定时 workflow；上游恢复更新时，到 Actions 手动运行一次即可。
 - **Fork 不能直接改成私有。** 需要私有副本时可在导入后转私有，或离开 Fork 网络后继续用脚本同步。
 - **Release 重传不等于官方签名。** 仓库会标明自动镜像；涉及法律再分发限制、独立署名或供应链证明的二进制，应额外核对上游许可证与签名策略。
@@ -195,7 +225,7 @@ python scripts/fork_autosync.py migrate-release-title `
 
 本仓库的测试不访问网络，使用内存模拟的 `gh` 覆盖：
 
-- 三个配置值的 YAML 安全引用、完整分支名校验与 Actions 表达式注入拒绝；
+- 四个配置值的 YAML 安全引用、完整分支名校验与 Actions 表达式注入拒绝；
 - 安装时不破坏不同内容的已有文件，显式 `--force` 才覆盖；
 - 内嵌 Python 的语法、并发、超时和工作流配置；
 - 附件缺失、大小错误、digest 错误、额外附件与自校验；
@@ -209,6 +239,7 @@ python scripts/fork_autosync.py migrate-release-title `
 - 草稿创建后列表短暂不可见的最终一致性场景有模拟测试，确认等待后继续上传并发布。
 - 下载期间上游附件 ID 变化会拒绝运行、磁盘不足会在下载前失败、已发布 Release 的 prerelease 状态会同步。
 - 旧标题迁移覆盖已知历史格式、原库来源说明、附件缺失/大小/digest 不一致、额外附件、草稿和人工标题拒绝。
+- 版本标记、CLI 版本、Git 仓库预检、MAX_RELEASE_BYTES 上限和草稿轮询瞬时错误恢复均有测试。
 
 执行：
 

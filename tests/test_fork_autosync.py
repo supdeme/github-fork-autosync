@@ -3,6 +3,7 @@ from __future__ import annotations
 import contextlib
 import importlib.util
 import io
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
@@ -23,15 +24,33 @@ class RenderTests(unittest.TestCase):
         self.assertIn('UPSTREAM: "acme/widget"', rendered)
         self.assertIn('DEFAULT_BRANCH: "release/main"', rendered)
         self.assertIn('INCLUDE_PRERELEASES: "true"', rendered)
+        self.assertIn("MAX_RELEASE_BYTES: 0", rendered)
+        self.assertIn("# github-fork-autosync-version: 2.3.0", rendered)
         self.assertIn("# Upstream-URL: https://github.com/acme/widget", rendered)
         self.assertNotIn("__UPSTREAM_URL__", rendered)
         self.assertNotIn("<OWNER>/<REPO>", rendered)
         self.assertNotIn("<DEFAULT_BRANCH>", rendered)
         self.assertNotIn("<INCLUDE_PRERELEASES>", rendered)
+        self.assertNotIn("<MAX_RELEASE_BYTES>", rendered)
+        self.assertNotIn("__VERSION__", rendered)
 
     def test_render_can_select_stable_releases_only(self) -> None:
-        rendered = fork_autosync.render_workflow("acme/widget", "main", include_prereleases=False)
+        rendered = fork_autosync.render_workflow(
+            "acme/widget", "main", include_prereleases=False, max_release_bytes=1024
+        )
         self.assertIn('INCLUDE_PRERELEASES: "false"', rendered)
+        self.assertIn("MAX_RELEASE_BYTES: 1024", rendered)
+
+    def test_render_rejects_negative_release_limit(self) -> None:
+        with self.assertRaises(ValueError):
+            fork_autosync.render_workflow("acme/widget", "main", max_release_bytes=-1)
+
+    def test_version_flag(self) -> None:
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output), self.assertRaises(SystemExit) as raised:
+            fork_autosync.main(["--version"])
+        self.assertEqual(raised.exception.code, 0)
+        self.assertIn("2.3.0", output.getvalue())
 
     def test_render_quotes_yaml_special_branch_names(self) -> None:
         rendered = fork_autosync.render_workflow("acme/widget", "!hotfix")
@@ -66,7 +85,16 @@ class InstallTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp:
             repo = Path(temp)
             code = fork_autosync.main(
-                ["install", "--repo", str(repo), "--upstream", "acme/widget", "--branch", "main"]
+                [
+                    "install",
+                    "--repo",
+                    str(repo),
+                    "--upstream",
+                    "acme/widget",
+                    "--branch",
+                    "main",
+                    "--skip-git-check",
+                ]
             )
             self.assertEqual(code, 0)
             destination = repo / fork_autosync.WORKFLOW_RELATIVE_PATH
@@ -81,15 +109,40 @@ class InstallTests(unittest.TestCase):
             destination.parent.mkdir(parents=True)
             destination.write_text("custom", encoding="utf-8")
             code = fork_autosync.main(
-                ["install", "--repo", str(repo), "--upstream", "acme/widget"]
+                ["install", "--repo", str(repo), "--upstream", "acme/widget", "--skip-git-check"]
             )
             self.assertEqual(code, 2)
             self.assertEqual(destination.read_text(encoding="utf-8"), "custom")
             code = fork_autosync.main(
-                ["install", "--repo", str(repo), "--upstream", "acme/widget", "--force"]
+                [
+                    "install",
+                    "--repo",
+                    str(repo),
+                    "--upstream",
+                    "acme/widget",
+                    "--force",
+                    "--skip-git-check",
+                ]
             )
             self.assertEqual(code, 0)
             self.assertIn('UPSTREAM: "acme/widget"', destination.read_text(encoding="utf-8"))
+
+    def test_install_rejects_non_git_directory_without_override(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            repo = Path(temp)
+            code = fork_autosync.main(["install", "--repo", str(repo), "--upstream", "acme/widget"])
+            self.assertEqual(code, 2)
+            self.assertFalse((repo / fork_autosync.WORKFLOW_RELATIVE_PATH).exists())
+
+    def test_install_reads_current_git_branch(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            repo = Path(temp)
+            subprocess.run(["git", "init", "-b", "main", str(repo)], check=True, capture_output=True)
+            output = io.StringIO()
+            with contextlib.redirect_stdout(output):
+                code = fork_autosync.main(["install", "--repo", str(repo), "--upstream", "acme/widget"])
+            self.assertEqual(code, 0)
+            self.assertIn("当前 Git 分支：main", output.getvalue())
 
 
 class ReleaseMigrationTests(unittest.TestCase):

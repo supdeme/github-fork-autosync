@@ -17,6 +17,16 @@ jobs:
     timeout-minutes: 10
     steps:
       - name: Checkout
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Run offline tests
         run: python3 -m unittest discover -s tests -v
+      - name: Install actionlint
+        run: go install github.com/rhysd/actionlint/cmd/actionlint@v1.7.12
+      - name: Lint workflows
+        run: |
+          "$(go env GOPATH)/bin/actionlint"
+          python3 scripts/fork_autosync.py render \
+            --upstream acme/widget \
+            --branch main \
+            --output "$RUNNER_TEMP/fork-autosync-sync-upstream.yml"
+          "$(go env GOPATH)/bin/actionlint" "$RUNNER_TEMP/fork-autosync-sync-upstream.yml"

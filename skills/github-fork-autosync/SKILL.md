@@ -3,7 +3,7 @@ name: github-fork-autosync
 description: 把公开 GitHub 上游仓库 Fork 到请求者账号，安装每日源码快照同步与可恢复、可校验的最新 Release 镜像；适用于“把我的 Fork 配成自动跟随上游”“备份最新安装包并验证附件”等请求。
 ---
 
-# GitHub Fork 自动同步 v2.1
+# GitHub Fork 自动同步 v2.1.1
 
 目标：让请求者账号下有一个能独立使用、每日跟随上游默认分支、并备份上游最新已发布 Release 的 Fork。
 
@@ -54,16 +54,16 @@ description: 把公开 GitHub 上游仓库 Fork 到请求者账号，安装每�
 python scripts/fork_autosync.py install --repo <本地 Fork 目录> --upstream <上游 owner/repo> --branch <分支>
 ```
 
-脚本只写本地文件，不自动 commit 或 push。现有 workflow 内容不同且未传 `--force` 时它会拒绝覆盖。
+脚本只写本地文件，不自动 commit 或 push。它会按 Git 规则校验分支名，拒绝以 `-` 开头、非法引用以及包含 `${{`/`}}` 的 Actions 表达式注入，并用合法的 YAML 双引号字符串写入两个配置值。现有 workflow 内容不同且未传 `--force` 时它会拒绝覆盖。
 
 也可以 `render --upstream ... --branch ...` 输出到标准输出。纯浏览器用户手动复制模板到 `.github/workflows/sync-upstream.yml`。模板只有两个配置值：
 
 ```yaml
-UPSTREAM: <OWNER>/<REPO>
-DEFAULT_BRANCH: <DEFAULT_BRANCH>
+UPSTREAM: "owner/repo"
+DEFAULT_BRANCH: "main"
 ```
 
-必须是上游 owner/repo，不能填请求者自己。工作流文件必须在 Fork 默认分支上才会被注册。
+必须是上游 owner/repo，不能填请求者自己；工作流运行时还会用 `GITHUB_REPOSITORY` 做强校验并拒绝自指。工作流文件必须在 Fork 默认分支上才会被注册。
 
 ## 5. 权限、令牌与安全
 
@@ -72,6 +72,8 @@ DEFAULT_BRANCH: <DEFAULT_BRANCH>
 - GitHub 会按 workflow 里的 `permissions` 调整令牌；不要声称“不修改仓库默认 Workflow permissions 就必然失败”。若推送被拒绝，按日志区分组织限制、分支保护、规则集、默认权限和 workflow 文件权限。
 - `GITHUB_TOKEN` 不能无权限修改 `.github/workflows/`；v2 的设计是保留 Fork 自己的 workflow 目录，不要建议伪造 `workflows: write`。
 - 同步只抓取上游 Git 对象和 Release 附件，不执行下载的附件。上游源码本身仍是不可信输入。
+- 上游 Release 标签也按不可信输入处理：以 `-` 开头或含控制字符时拒绝；调用 `gh` 时标志放在位置参数前，并显式插入 `--`，防止标签被解析成命令行选项。
+- `actions/checkout` 固定到完整 commit SHA，不跟随可变的 major 标签。
 - Fork 创建时已有的上游 CI、发布、签名流程可能继续被事件触发。建议在首次同步前检查 Actions 并禁用不用的上游工作流，只保留 `Sync fork with upstream`。禁用只影响未来运行，已有排队任务需要单独查看。
 
 ## 6. 源码同步语义
@@ -104,18 +106,20 @@ DEFAULT_BRANCH: <DEFAULT_BRANCH>
 2. 取该 Release 全部分页附件，在临时目录用 `gh release download` 下载。
 3. 逐项核对文件存在、大小和本地 SHA-256；若上游 API 有 `digest`，必须与本地一致。
 4. 生成确定性的 `fork-autosync-manifest.json`，包含来源仓库、Release ID、标签、标题、URL、发布时间、预发布标志、上游说明、各附件大小和 SHA-256。
-5. 目标无同名 Release 时先创建草稿；同名旧镜像不完整时就地修复。
-6. 每批最多 8 个文件上传，路径用参数数组传递，所以空格文件名安全。幂等上传使用 `--clobber` 和有限重试。
+5. 目标无同名 Release 时先创建草稿；创建命令报错但服务端可能已经成功时，按 tag 回查并继续。已有同 tag Release 必须带当前“（自动镜像备份）”或旧版“（镜像备份）”标题标记，否则拒绝接管。
+6. 新草稿或遗留草稿每批最多 8 个文件，使用 `--clobber` 和有限次重试保持幂等。附件名直接采用 GitHub API 返回的规范化名称；`gh` 用参数数组调用，不拼 shell。GitHub 会把空格规范化为点，不要承诺保留本地原始空格文件名。
 7. 上传后用远端附件元数据核对名称、大小、上传状态和 digest；草稿缺少可核对 digest 时不得发布，保留草稿等下次重试。
-8. 全部通过才用 GitHub API 把草稿发布；稳定版标为 latest，预发布版保持 prerelease。
-9. 发布后再核对；若平台没返回 digest，则下载镜像附件重新计算 SHA-256。
+8. 已发布镜像只允许增量补齐缺失的预期附件，上传时不带 `--clobber`；已有附件大小、状态或哈希不一致时直接报错交给人工处理。
+9. 全部通过才用 GitHub API 把草稿发布；稳定版标为 latest，预发布版保持 prerelease。上传完成后先删除上游暂存目录，再按需回读，避免同时保留两倍大附件。
+10. 发布后再核对；若平台没返回 digest，则下载镜像附件重新计算 SHA-256。
 
 已有完整发布镜像输出 `already mirrored and verified: <tag>`。新发布或修复后输出 `published verified mirror release: <tag>` / `mirror verified: <tag>`。
 
 冲突策略：
 
 - 目标存在上游没有的额外附件时任务失败，不自动删除用户文件。
-- 同名镜像附件内容与当前上游不一致时以校验通过的上游内容覆盖。
+- 同 tag 的人工 Release 不允许被接管或改写。
+- 草稿内的同名附件可以安全覆盖；已发布镜像中的同名附件若内容不符，只报告，不覆盖。
 - 只镜像运行当天最新一个已发布 Release，不补更早版本；不重新打包、不构造上游没有的附件。
 - 清单是额外元数据附件，汇报时不要把目标附件总数说成与上游完全相同；应说“上游附件全部原样保留，另加一个来源清单”。
 
@@ -128,13 +132,13 @@ DEFAULT_BRANCH: <DEFAULT_BRANCH>
 - 权限：push 没有 403/422，或明确识别为分支规则/组织限制。
 - Release：核对 `already mirrored and verified`、`published verified mirror release`、`mirror verified` 之一；失败时任务必须是红色，并保留草稿或明确报错。
 - 清单：从目标 Release 下载 `fork-autosync-manifest.json`，逐项核对上游附件的名称、大小、`sha256`；目标若还有额外附件，应只有这份清单。
-- 若目标是旧版遗留的不完整 Release，首次升级运行应补齐并最终验证；若出现额外附件错误，交给用户决定如何处理，不静默删除。
+- 若目标是带旧版镜像标题标记且只缺附件的 Release，首次升级运行会用无 `--clobber` 的增量上传补齐并最终验证；若出现内容不符或额外附件错误，交给用户决定如何处理，不静默删除或覆盖。
 
 API 读取最近一次 workflow run/commit 时注意缓存；普通 contents API 可能短暂返回旧内容，优先看 commits/runs API 或带缓存破坏参数的 raw 内容。
 
 ## 9. 升级与排错
 
-从旧 v2 升级时，整份替换 Fork 中的 `.github/workflows/sync-upstream.yml`；不需要改分支内容。第一次运行会修复此前缺清单或缺附件的镜像。
+从旧版升级时，整份替换 Fork 中的 `.github/workflows/sync-upstream.yml`；不需要改分支内容。第一次运行会核对标题标记，只对已发布镜像做无损增量补齐；人工 Release 或内容冲突会失败并等待人工处理。
 
 排错时读 `references/troubleshooting.md`，并遵循：
 

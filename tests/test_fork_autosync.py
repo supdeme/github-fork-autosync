@@ -17,10 +17,14 @@ SPEC.loader.exec_module(fork_autosync)
 class RenderTests(unittest.TestCase):
     def test_render_replaces_both_values(self) -> None:
         rendered = fork_autosync.render_workflow("acme/widget", "release/main")
-        self.assertIn("UPSTREAM: acme/widget", rendered)
-        self.assertIn("DEFAULT_BRANCH: release/main", rendered)
+        self.assertIn('UPSTREAM: "acme/widget"', rendered)
+        self.assertIn('DEFAULT_BRANCH: "release/main"', rendered)
         self.assertNotIn("<OWNER>/<REPO>", rendered)
         self.assertNotIn("<DEFAULT_BRANCH>", rendered)
+
+    def test_render_quotes_yaml_special_branch_names(self) -> None:
+        rendered = fork_autosync.render_workflow("acme/widget", "!hotfix")
+        self.assertIn('DEFAULT_BRANCH: "!hotfix"', rendered)
 
     def test_render_rejects_bad_upstream(self) -> None:
         for value in ("acme", "acme/", "/widget", "acme/../widget", "acme/wi dget"):
@@ -28,7 +32,20 @@ class RenderTests(unittest.TestCase):
                 fork_autosync.render_workflow(value, "main")
 
     def test_render_rejects_bad_branch(self) -> None:
-        for value in ("", "a b", "main~1", "bad:name"):
+        for value in (
+            "",
+            "a b",
+            "main~1",
+            "bad:name",
+            "-main",
+            "feature..oops",
+            "bad.lock",
+            "a//b",
+            "feature/.hidden",
+            "feature/@{",
+            "${{github.repository}}",
+            "${{secrets.GITHUB_TOKEN}}",
+        ):
             with self.subTest(value=value), self.assertRaises(ValueError):
                 fork_autosync.render_workflow("acme/widget", value)
 
@@ -44,7 +61,7 @@ class InstallTests(unittest.TestCase):
             destination = repo / fork_autosync.WORKFLOW_RELATIVE_PATH
             data = destination.read_bytes()
             self.assertNotIn(b"\r\n", data)
-            self.assertIn(b"UPSTREAM: acme/widget", data)
+            self.assertIn(b'UPSTREAM: "acme/widget"', data)
 
     def test_install_requires_force_for_different_file(self) -> None:
         with tempfile.TemporaryDirectory() as temp:
@@ -61,7 +78,7 @@ class InstallTests(unittest.TestCase):
                 ["install", "--repo", str(repo), "--upstream", "acme/widget", "--force"]
             )
             self.assertEqual(code, 0)
-            self.assertIn("UPSTREAM: acme/widget", destination.read_text(encoding="utf-8"))
+            self.assertIn('UPSTREAM: "acme/widget"', destination.read_text(encoding="utf-8"))
 
 
 if __name__ == "__main__":

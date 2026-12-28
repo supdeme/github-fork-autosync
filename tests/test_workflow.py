@@ -59,8 +59,8 @@ class WorkflowStructureTests(unittest.TestCase):
 
     def test_only_two_configuration_placeholders_are_used(self) -> None:
         text = workflow_text()
-        self.assertEqual(text.count("<OWNER>/<REPO>"), 2)  # 一行说明 + 一个真实配置
-        self.assertEqual(text.count("<DEFAULT_BRANCH>"), 2)
+        self.assertEqual(text.count("<OWNER>/<REPO>"), 1)
+        self.assertEqual(text.count("<DEFAULT_BRANCH>"), 1)
         self.assertNotIn("<REPO>", text.replace("<OWNER>/<REPO>", ""))
 
     def test_reliability_controls_exist(self) -> None:
@@ -71,12 +71,22 @@ class WorkflowStructureTests(unittest.TestCase):
         self.assertIn("fetch-depth: 1", text)
         self.assertIn("contents: write", text)
         self.assertNotIn("secrets.GITHUB_TOKEN", text)
+        self.assertIn("actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1", text)
+        self.assertNotIn("actions/checkout@v7", text)
+        self.assertIn('"${UPSTREAM,,}" == "${GITHUB_REPOSITORY,,}"', text)
 
     def test_release_errors_are_not_swallowed(self) -> None:
         script = embedded_python()
         self.assertNotIn("|| true", script)
         self.assertIn("created draft mirror release", script)
         self.assertIn("上传后校验失败", script)
+
+    def test_ci_runs_actionlint_with_pinned_checkout(self) -> None:
+        validate = (ROOT / ".github" / "workflows" / "validate.yml").read_text(encoding="utf-8")
+        self.assertIn("actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1", validate)
+        self.assertNotIn("actions/checkout@v7", validate)
+        self.assertIn("actionlint/cmd/actionlint@v1.7.12", validate)
+        self.assertIn("scripts/fork_autosync.py render", validate)
 
 
 class AuditTests(unittest.TestCase):
@@ -129,8 +139,10 @@ class FakeGitHub:
 
     def __init__(self, fail_upload: bool = False) -> None:
         self.fail_upload = fail_upload
+        self.fail_create_after_creating = False
         self.calls: list[tuple[str, ...]] = []
         self.upload_calls = 0
+        self.uploads: list[dict[str, object]] = []
         self.files = {"安装 包.zip": b"release bytes", "checksums.txt": b"checksums"}
         self.upstream_release = {
             "id": 101,
@@ -182,41 +194,69 @@ class FakeGitHub:
             return self.ok(json.dumps(self.upstream_release))
 
         if rest[:2] == ("release", "download"):
-            tag, repo, directory = rest[2], rest[rest.index("--repo") + 1], Path(rest[rest.index("--dir") + 1])
-            files = self.files if repo == "upstream/demo" else {
-                name: self.target_files[(tag, name)]
-                for (_, name) in self.target_files.keys()
-                if _ == tag
-            }
+            boundary = rest.index("--")
+            options, positionals = rest[:boundary], rest[boundary + 1 :]
+            assert options[0:2] == ("release", "download")
+            tag = positionals[0]
+            repo = options[options.index("--repo") + 1]
+            directory = Path(options[options.index("--dir") + 1])
+            if repo == "upstream/demo":
+                files = self.files
+            else:
+                files = {
+                    name: data
+                    for (file_tag, name), data in self.target_files.items()
+                    if file_tag == tag
+                }
             for name, data in files.items():
                 (directory / name).write_bytes(data)
             return self.ok()
 
         if rest[:2] == ("release", "create"):
-            tag = rest[2]
+            boundary = rest.index("--")
+            options, positionals = rest[:boundary], rest[boundary + 1 :]
+            tag = positionals[0]
             release = {
                 "id": 501,
                 "tag_name": tag,
-                "name": "mirror",
-                "body": "",
+                "name": options[options.index("--title") + 1],
+                "body": options[options.index("--notes") + 1],
                 "draft": True,
-                "prerelease": "--prerelease" in rest,
+                "prerelease": "--prerelease" in options,
                 "assets": [],
             }
             self.releases.append(release)
+            if self.fail_create_after_creating:
+                return self.fail("simulated timeout after create")
             return self.ok()
 
         if rest[:2] == ("release", "upload"):
             self.upload_calls += 1
             if self.fail_upload:
                 return self.fail("simulated upload failure")
-            tag = rest[2]
-            begin = 3
-            end = rest.index("--repo")
+            boundary = rest.index("--")
+            options, positionals = rest[:boundary], rest[boundary + 1 :]
+            tag = positionals[0]
+            paths = [Path(value) for value in positionals[1:]]
+            repo = options[options.index("--repo") + 1]
+            clobber = "--clobber" in options
+            self.uploads.append(
+                {
+                    "tag": tag,
+                    "repo": repo,
+                    "names": [path.name for path in paths],
+                    "clobber": clobber,
+                }
+            )
             release = next(item for item in self.releases if item["tag_name"] == tag)
             assets = {asset["name"]: asset for asset in release["assets"]}
-            for raw_path in rest[begin:end]:
-                path = Path(raw_path)
+            if clobber:
+                for path in paths:
+                    assets.pop(path.name, None)
+                    self.target_files.pop((tag, path.name), None)
+            elif any(path.name in assets for path in paths):
+                return self.fail("asset already exists without --clobber")
+            for path in paths:
                 data = path.read_bytes()
                 self.target_files[(tag, path.name)] = data
                 assets[path.name] = {
@@ -276,6 +316,7 @@ class ReleaseFlowTests(unittest.TestCase):
         self.assertEqual(manifest["upstream_release_id"], 101)
         self.assertEqual(len(manifest["assets"]), 2)
         self.assertIn("mirror verified", stdout)
+        self.assertTrue(fake.uploads[0]["clobber"])
 
         before = fake.upload_calls
         code, stdout, stderr = self.invoke(fake)
@@ -291,6 +332,95 @@ class ReleaseFlowTests(unittest.TestCase):
         self.assertTrue(fake.releases[0]["draft"])
         self.assertNotIn("published verified mirror release", stdout)
         self.assertIn("simulated upload failure", stderr)
+
+    def test_leading_dash_release_tag_is_rejected_before_any_release_call(self) -> None:
+        fake = FakeGitHub()
+        fake.upstream_release["tag_name"] = "--output=unexpected-file"
+        code, stdout, stderr = self.invoke(fake)
+        self.assertEqual(code, 1)
+        self.assertIn("拒绝不安全的 Release 标签", stderr)
+        release_calls = [call for call in fake.calls if call[1:3] in (("release", "download"), ("release", "create"))]
+        self.assertEqual(release_calls, [])
+
+    def test_existing_unmarked_release_is_not_taken_over(self) -> None:
+        fake = FakeGitHub()
+        fake.releases.append(
+            {
+                "id": 777,
+                "tag_name": "v1.2.3",
+                "name": "我自己的发布草稿",
+                "body": "人工维护",
+                "draft": True,
+                "prerelease": False,
+                "assets": [],
+            }
+        )
+        code, stdout, stderr = self.invoke(fake)
+        self.assertEqual(code, 1)
+        self.assertIn("拒绝接管", stderr)
+        self.assertEqual(fake.upload_calls, 0)
+        self.assertTrue(fake.releases[0]["draft"])
+        self.assertEqual(fake.releases[0]["name"], "我自己的发布草稿")
+
+    def test_ambiguous_draft_create_recovers_by_tag_lookup(self) -> None:
+        fake = FakeGitHub()
+        fake.fail_create_after_creating = True
+        code, stdout, stderr = self.invoke(fake)
+        self.assertEqual(code, 0, stderr)
+        self.assertEqual(len(fake.releases), 1)
+        self.assertFalse(fake.releases[0]["draft"])
+        self.assertIn("但目标 Release 已存在", stdout)
+        self.assertIn("mirror verified", stdout)
+
+    def test_legacy_published_mirror_only_adds_missing_files_without_clobber(self) -> None:
+        fake = FakeGitHub()
+        existing_assets = [
+            {
+                "name": name,
+                "size": len(data),
+                "digest": "sha256:" + hashlib.sha256(data).hexdigest(),
+                "state": "uploaded",
+            }
+            for name, data in fake.files.items()
+        ]
+        fake.releases.append(
+            {
+                "id": 778,
+                "tag_name": "v1.2.3",
+                "name": "demo v1.2.3（镜像备份）",
+                "body": "旧版自动镜像",
+                "draft": False,
+                "prerelease": False,
+                "assets": existing_assets,
+            }
+        )
+        for name, data in fake.files.items():
+            fake.target_files[("v1.2.3", name)] = data
+
+        code, stdout, stderr = self.invoke(fake)
+        self.assertEqual(code, 0, stderr)
+        self.assertEqual(len(fake.uploads), 1)
+        self.assertFalse(fake.uploads[0]["clobber"])
+        self.assertEqual(fake.uploads[0]["names"], ["fork-autosync-manifest.json"])
+        self.assertFalse(fake.releases[0]["draft"])
+        for name, data in fake.files.items():
+            self.assertEqual(fake.target_files[("v1.2.3", name)], data)
+        self.assertIn("mirror verified", stdout)
+
+    def test_published_mirror_with_wrong_digest_is_reported_without_clobber(self) -> None:
+        fake = FakeGitHub()
+        code, stdout, stderr = self.invoke(fake)
+        self.assertEqual(code, 0, stderr)
+        release = fake.releases[0]
+        damaged = next(asset for asset in release["assets"] if asset["name"] == "checksums.txt")
+        damaged["digest"] = "sha256:" + "0" * 64
+        before = fake.upload_calls
+
+        code, stdout, stderr = self.invoke(fake)
+        self.assertEqual(code, 1)
+        self.assertIn("拒绝使用 --clobber 自动覆盖", stderr)
+        self.assertEqual(fake.upload_calls, before)
+        self.assertEqual(fake.target_files[("v1.2.3", "checksums.txt")], b"checksums")
 
 
 if __name__ == "__main__":

@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 import re
 import sys
 from pathlib import Path
@@ -14,21 +15,42 @@ TEMPLATE = ROOT / "skills" / "github-fork-autosync" / "references" / "sync-upstr
 UPSTREAM_VALUE = "<OWNER>/<REPO>"
 BRANCH_VALUE = "<DEFAULT_BRANCH>"
 WORKFLOW_RELATIVE_PATH = Path(".github") / "workflows" / "sync-upstream.yml"
+UPSTREAM_LINE = "      UPSTREAM: <OWNER>/<REPO>"
+BRANCH_LINE = "      DEFAULT_BRANCH: <DEFAULT_BRANCH>"
 
 
 def validate_inputs(upstream: str, branch: str) -> None:
     if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", upstream):
         raise ValueError("上游仓库必须为 owner/repo 格式，例如 torvalds/linux")
-    if not branch or any(char.isspace() for char in branch):
-        raise ValueError("分支名不能为空，也不能包含空白字符")
+    if not branch:
+        raise ValueError("分支名不能为空")
+    if branch.startswith("-"):
+        raise ValueError("分支名不能以 - 开头")
+    if "${{" in branch or "}}" in branch:
+        raise ValueError("分支名不能包含 GitHub Actions 表达式标记")
+    if any(char.isspace() or ord(char) < 32 or ord(char) == 127 for char in branch):
+        raise ValueError("分支名不能包含空白或控制字符")
     if any(char in branch for char in "~^:?*[\\"):
         raise ValueError("分支名包含 Git 不允许的字符")
+    if branch == "@" or ".." in branch or "@{" in branch or "//" in branch:
+        raise ValueError("分支名不是合法的 Git 引用")
+    if branch.startswith(("/", ".")) or branch.endswith(("/", ".", ".lock")):
+        raise ValueError("分支名不是合法的 Git 引用")
+    for component in branch.split("/"):
+        if not component or component.startswith(".") or component.endswith(".lock"):
+            raise ValueError("分支名不是合法的 Git 引用")
 
 
 def render_workflow(upstream: str, branch: str) -> str:
     validate_inputs(upstream, branch)
     template = TEMPLATE.read_text(encoding="utf-8")
-    rendered = template.replace(UPSTREAM_VALUE, upstream).replace(BRANCH_VALUE, branch)
+    if template.count(UPSTREAM_LINE) != 1 or template.count(BRANCH_LINE) != 1:
+        raise RuntimeError("模板中的配置占位符数量异常")
+    rendered = template.replace(
+        UPSTREAM_LINE, f"      UPSTREAM: {json.dumps(upstream, ensure_ascii=False)}"
+    ).replace(
+        BRANCH_LINE, f"      DEFAULT_BRANCH: {json.dumps(branch, ensure_ascii=False)}"
+    )
     if UPSTREAM_VALUE in rendered or BRANCH_VALUE in rendered:
         raise RuntimeError("模板仍包含未替换的占位符")
     return rendered.replace("\r\n", "\n")

@@ -34,6 +34,9 @@ class DocumentationTests(unittest.TestCase):
             "references/noncommercial-license.txt",
             "漏了必失败",
             "这是唯一原因",
+            "文件名包含空格也不需要手动改名",
+            "所以空格文件名安全",
+            "上游已有同名附件但内容不同：以本次校验通过的上游内容为准，使用 `--clobber` 更新镜像附件。",
         ):
             with self.subTest(obsolete=obsolete):
                 self.assertNotIn(obsolete, combined)

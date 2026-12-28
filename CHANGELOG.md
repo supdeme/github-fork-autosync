@@ -1,5 +1,12 @@
 # 变更记录
 
+## v2.1.3
+
+- 新增 `INCLUDE_PRERELEASES` 配置和 `install/render --stable-only` 选项：默认仍包含 prerelease，显式关闭后只选择最新的非预发布 Release。
+- 渲染后的同步工作流头部写入完整 `# Upstream-URL: https://github.com/<owner>/<repo>`；连同 `UPSTREAM` 配置一起保存在会被永久保留的 workflow 目录中，降低 Fork 关系丢失后找不到原库的风险。
+- 工作流启动校验新增 prerelease 策略布尔值检查，脚本渲染和手动安装文档同步更新。
+- 测试扩充到 31 项，新增稳定版筛选和 `Upstream-URL` 渲染断言。
+
 ## v2.1.2
 
 - 把生成来源清单与上游附件分开处理：上游只修改标题、发布说明或预发布标记时，允许仅刷新 `fork-autosync-manifest.json`，不再把已发布镜像误判为损坏。

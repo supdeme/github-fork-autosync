@@ -3,7 +3,7 @@ name: github-fork-autosync
 description: 把公开 GitHub 上游仓库 Fork 到请求者账号，安装每日源码快照同步与可恢复、可校验的最新 Release 镜像；适用于“把我的 Fork 配成自动跟随上游”“备份最新安装包并验证附件”等请求。
 ---
 
-# GitHub Fork 自动同步 v2.1.2
+# GitHub Fork 自动同步 v2.1.3
 
 目标：让请求者账号下有一个能独立使用、每日跟随上游默认分支、并备份上游最新已发布 Release 的 Fork。
 
@@ -44,6 +44,8 @@ description: 把公开 GitHub 上游仓库 Fork 到请求者账号，安装每�
 
 优先走 GitHub UI 或 `gh repo fork <上游> --clone=false`。验证 Fork 页面出现 `forked from` 与 `Sync fork`。
 
+创建完成后把原库信息固化到 Fork 内：脚本生成的工作流头部会写入 `# Upstream-URL: https://github.com/<owner>/<repo>`，并在 `UPSTREAM` 配置中保留 `owner/repo`。不要只依赖 GitHub 的 Fork 关系或页面文字，因为改名、转私有、Import 或离开 Fork 网络后这些信息可能消失。
+
 只在 Fork 被禁用或不可用时走 `https://github.com/new/import`：它没有 Fork 关系、描述和话题，也不能继承 Release 附件。Import 后同步仍依赖同一份 Actions 模板。
 
 ## 4. 安装工作流
@@ -54,13 +56,14 @@ description: 把公开 GitHub 上游仓库 Fork 到请求者账号，安装每�
 python scripts/fork_autosync.py install --repo <本地 Fork 目录> --upstream <上游 owner/repo> --branch <分支>
 ```
 
-脚本只写本地文件，不自动 commit 或 push。它会按 Git 规则校验分支名，拒绝以 `-` 开头、非法引用以及包含 `${{`/`}}` 的 Actions 表达式注入，并用合法的 YAML 双引号字符串写入两个配置值。现有 workflow 内容不同且未传 `--force` 时它会拒绝覆盖。
+脚本只写本地文件，不自动 commit 或 push。它会按 Git 规则校验分支名，拒绝以 `-` 开头、非法引用以及包含 `${{`/`}}` 的 Actions 表达式注入，并用合法的 YAML 双引号字符串写入三个配置值；生成文件头部还会记录完整 `Upstream-URL`。默认镜像最新已发布 Release（含 prerelease）；传入 `--stable-only` 时写入 `INCLUDE_PRERELEASES: "false"`，只选择最新稳定版。现有 workflow 内容不同且未传 `--force` 时它会拒绝覆盖。
 
-也可以 `render --upstream ... --branch ...` 输出到标准输出。纯浏览器用户手动复制模板到 `.github/workflows/sync-upstream.yml`。模板只有两个配置值：
+也可以 `render --upstream ... --branch ...` 输出到标准输出。纯浏览器用户手动复制模板到 `.github/workflows/sync-upstream.yml`。模板只有三个配置值：
 
 ```yaml
 UPSTREAM: "owner/repo"
 DEFAULT_BRANCH: "main"
+INCLUDE_PRERELEASES: "true"  # false：只镜像最新稳定版，跳过 prerelease
 ```
 
 必须是上游 owner/repo，不能填请求者自己；工作流运行时还会用 `GITHUB_REPOSITORY` 做强校验并拒绝自指。工作流文件必须在 Fork 默认分支上才会被注册。
@@ -102,7 +105,7 @@ DEFAULT_BRANCH: "main"
 
 模板用内嵌 Python 3 与 runner 预装的 `gh` 完成事务式镜像：
 
-1. 查询上游最新一个**已发布** Release；草稿不算，无 Release 输出 `upstream has no published releases, skip mirroring`。
+1. 查询上游符合策略的最新一个**已发布** Release；草稿不算。`INCLUDE_PRERELEASES: "true"` 时包含 prerelease；为 `"false"` 时按 GitHub 列表顺序选择最新的非 prerelease 稳定版。没有候选时输出跳过信息，不自行打包。
 2. 取该 Release 全部分页附件，先校验附件名非空、无路径分隔符、无重复且不与生成清单冲突，再在临时目录用 `gh release download` 下载；下载后核对本地文件集合与 API 列表完全一致。
 3. 逐项核对文件存在、大小和本地 SHA-256；若上游 API 有 `digest`，必须与本地一致。
 4. 生成确定性的 `fork-autosync-manifest.json`，包含来源仓库、Release ID、标签、标题、URL、发布时间、预发布标志、上游说明、各附件大小和 SHA-256。

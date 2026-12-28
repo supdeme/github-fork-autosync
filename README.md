@@ -1,4 +1,4 @@
-# GitHub Fork 自动同步器 v2.1.2
+# GitHub Fork 自动同步器 v2.1.3
 
 把别人的 GitHub 仓库复制到自己账号下，每天跟随上游默认分支，并把上游最新一个已发布 Release 的附件原样备份到自己仓库。
 
@@ -51,6 +51,8 @@ python scripts/fork_autosync.py install `
 
 脚本会把模板写入目标仓库的 `.github/workflows/sync-upstream.yml`。已有同名文件且内容不同时不会擅自覆盖，确认后加 `--force`。
 
+默认会镜像最新一个已发布 Release，包括 prerelease。若只想跟随最新稳定版，在 `install` 或 `render` 后加 `--stable-only`。
+
 只想生成文件内容可以执行：
 
 ```powershell
@@ -65,11 +67,12 @@ python scripts/fork_autosync.py render --upstream 原作者/原仓库 --branch m
 .github/workflows/sync-upstream.yml
 ```
 
-模板只要求替换两个配置值：
+模板只要求替换三个配置值：
 
 ```yaml
 UPSTREAM: <OWNER>/<REPO>       # 改成上游的 原作者/原仓库
 DEFAULT_BRANCH: <DEFAULT_BRANCH>  # 一般是 main，也可能是 master
+INCLUDE_PRERELEASES: "true"     # false 时只选最新稳定版，跳过 prerelease
 ```
 
 不要填自己的用户名作为 `UPSTREAM`，否则会同步自己。文件名必须是 `.yml` 或 `.yaml`；GitHub Actions 只识别默认分支上的工作流配置。
@@ -127,7 +130,7 @@ Fork 会保留它创建时已有的上游 workflows。同步只修改非 workflo
 - 上传后远端没有返回可核对的 digest：任务不放行草稿发布；已发布镜像允许旧附件缺少 API digest，并在最终验收时回读全部附件计算 SHA-256。
 - 网络操作只对幂等步骤做有限次重试；创建草稿命令报错后会按 tag 回查，若服务端其实已经创建则继续核对附件。
 - 上游标签以 `-` 开头或包含控制字符时任务直接失败，所有 `gh` 位置参数都放在 `--` 之后，避免被解析成命令行选项。
-- 只镜像运行当天最新的一个已发布 Release。若上游一天内连续发布多个版本，中间版本不会自动补录。
+- 默认只镜像运行当天最新的一个已发布 Release，包括预发布版；若上游一天内连续发布多个版本，中间版本不会自动补录。设置 `INCLUDE_PRERELEASES: "false"` 后，只选择未标记 prerelease 的最新稳定版。
 
 要核对镜像，可打开 Fork 的 Releases，确认标题带“自动镜像备份”，下载 `fork-autosync-manifest.json`，将其中每个附件的 `size` 和 `sha256` 与实际文件比对。上游附件名称与内容不变；清单是额外增加的元数据文件。
 
@@ -164,7 +167,7 @@ Fork 会保留它创建时已有的上游 workflows。同步只修改非 workflo
 
 本仓库的测试不访问网络，使用内存模拟的 `gh` 覆盖：
 
-- 两个配置值的 YAML 安全引用、完整分支名校验与 Actions 表达式注入拒绝；
+- 三个配置值的 YAML 安全引用、完整分支名校验与 Actions 表达式注入拒绝；
 - 安装时不破坏不同内容的已有文件，显式 `--force` 才覆盖；
 - 内嵌 Python 的语法、并发、超时和工作流配置；
 - 附件缺失、大小错误、digest 错误、额外附件与自校验；
@@ -174,6 +177,7 @@ Fork 会保留它创建时已有的上游 workflows。同步只修改非 workflo
 - 上游发布说明变化只刷新生成清单、旧附件没有 API digest 时回读验证、部分上传成功后只重试剩余附件，以及草稿恢复期间被并发发布时拒绝进入覆盖路径；
 - 上游附件名在下载前完成路径安全校验，避免恶意名称先落到本地文件系统；
 - 上游标签参数注入、自指配置和固定到 commit SHA 的 `actions/checkout` 均有结构或行为测试。
+- 默认包含 prerelease 与 `--stable-only` 稳定版选择模式均有行为测试。
 
 执行：
 

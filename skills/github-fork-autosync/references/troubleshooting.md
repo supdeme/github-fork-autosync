@@ -4,9 +4,10 @@
 
 ## 配置与工作流注册
 
-- `请先把 UPSTREAM 和 DEFAULT_BRANCH 的占位符替换为真实值`：把两处 `<...>` 换成上游与真实分支，尖括号一起删掉。
+- `请先把 UPSTREAM、DEFAULT_BRANCH 和 INCLUDE_PRERELEASES 的占位符替换为真实值`：用脚本重新生成，或把三处 `<...>` 换成真实配置，尖括号一起删掉。
 - `UPSTREAM 必须为 owner/repo 格式`：不要写完整 URL、自己的 Fork 或多余斜杠。
 - `UPSTREAM 不能指向当前 Fork 仓库自身`：把配置改回真正的上游；不要通过关闭检查绕过。
+- `INCLUDE_PRERELEASES 只能是 true 或 false`：只填写小写布尔字符串 `"true"`（包含预发布版）或 `"false"`（只选稳定版）。
 - `分支名不能包含 GitHub Actions 表达式标记` 或 `分支名不是合法的 Git 引用`：使用 `fork_autosync.py install/render` 重新生成，不要手工放宽校验或把 `${{...}}` 写进配置。
 - Actions 左侧没有工作流：确认文件路径是 `.github/workflows/sync-upstream.yml`，且文件在 Fork 默认分支上。
 - YAML 报无效：优先用 `scripts/fork_autosync.py install` 生成；手工粘贴若破坏缩进，用上传文件而不是网页编辑器键盘注入。

@@ -1,5 +1,6 @@
 # 复制到 Fork 仓库的 .github/workflows/sync-upstream.yml。
-# 优先用 scripts/fork_autosync.py render/install 生成；手工安装时只改下方 env 中两项。
+# 优先用 scripts/fork_autosync.py render/install 生成；手工安装时改下方 env 中三项。
+# Upstream-URL: __UPSTREAM_URL__
 name: Sync fork with upstream
 
 on:
@@ -22,13 +23,14 @@ jobs:
     env:
       UPSTREAM: <OWNER>/<REPO>
       DEFAULT_BRANCH: <DEFAULT_BRANCH>
+      INCLUDE_PRERELEASES: <INCLUDE_PRERELEASES>
     steps:
       - name: Validate configuration
         shell: bash
         run: |
           set -euo pipefail
-          if [[ "$UPSTREAM" == *"<"* || "$DEFAULT_BRANCH" == *"<"* ]]; then
-            echo "::error::请先把 UPSTREAM 和 DEFAULT_BRANCH 的占位符替换为真实值"
+          if [[ "$UPSTREAM" == *"<"* || "$DEFAULT_BRANCH" == *"<"* || "$INCLUDE_PRERELEASES" == *"<"* ]]; then
+            echo "::error::请先把 UPSTREAM、DEFAULT_BRANCH 和 INCLUDE_PRERELEASES 的占位符替换为真实值"
             exit 1
           fi
           if [[ ! "$UPSTREAM" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]]; then
@@ -41,6 +43,10 @@ jobs:
           fi
           if [[ -z "$DEFAULT_BRANCH" ]]; then
             echo "::error::DEFAULT_BRANCH 不能为空"
+            exit 1
+          fi
+          if [[ "$INCLUDE_PRERELEASES" != "true" && "$INCLUDE_PRERELEASES" != "false" ]]; then
+            echo "::error::INCLUDE_PRERELEASES 只能是 true 或 false"
             exit 1
           fi
 
@@ -342,11 +348,22 @@ jobs:
                   work = Path(temp)
 
                   # 1. 选取上游最新一个“已发布”Release；草稿不算。
-                  latest = gh_json("api", f"repos/{UPSTREAM}/releases?per_page=1")
-                  if not latest:
-                      print("upstream has no published releases, skip mirroring")
+                  include_prereleases = os.environ.get("INCLUDE_PRERELEASES", "true").lower()
+                  if include_prereleases not in ("true", "false"):
+                      raise CommandError("INCLUDE_PRERELEASES 只能是 true 或 false")
+                  if include_prereleases == "true":
+                      candidates = gh_json("api", f"repos/{UPSTREAM}/releases?per_page=1")
+                  else:
+                      candidates = [
+                          release
+                          for release in paginated(f"repos/{UPSTREAM}/releases?per_page=100")
+                          if not release.get("draft") and not release.get("prerelease")
+                      ]
+                  if not candidates:
+                      scope = "published" if include_prereleases == "true" else "stable published"
+                      print(f"upstream has no {scope} releases, skip mirroring")
                       return
-                  upstream_release = gh_json("api", f"repos/{UPSTREAM}/releases/{latest[0]['id']}")
+                  upstream_release = gh_json("api", f"repos/{UPSTREAM}/releases/{candidates[0]['id']}")
                   tag = upstream_release["tag_name"]
                   validate_release_tag(tag)
                   upstream_assets = paginated(

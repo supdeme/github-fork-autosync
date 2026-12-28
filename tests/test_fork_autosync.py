@@ -19,8 +19,16 @@ class RenderTests(unittest.TestCase):
         rendered = fork_autosync.render_workflow("acme/widget", "release/main")
         self.assertIn('UPSTREAM: "acme/widget"', rendered)
         self.assertIn('DEFAULT_BRANCH: "release/main"', rendered)
+        self.assertIn('INCLUDE_PRERELEASES: "true"', rendered)
+        self.assertIn("# Upstream-URL: https://github.com/acme/widget", rendered)
+        self.assertNotIn("__UPSTREAM_URL__", rendered)
         self.assertNotIn("<OWNER>/<REPO>", rendered)
         self.assertNotIn("<DEFAULT_BRANCH>", rendered)
+        self.assertNotIn("<INCLUDE_PRERELEASES>", rendered)
+
+    def test_render_can_select_stable_releases_only(self) -> None:
+        rendered = fork_autosync.render_workflow("acme/widget", "main", include_prereleases=False)
+        self.assertIn('INCLUDE_PRERELEASES: "false"', rendered)
 
     def test_render_quotes_yaml_special_branch_names(self) -> None:
         rendered = fork_autosync.render_workflow("acme/widget", "!hotfix")

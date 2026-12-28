@@ -46,6 +46,7 @@ def load_mirror_module() -> types.ModuleType:
             "UPSTREAM": "upstream/demo",
             "TARGET_REPOSITORY": "me/demo",
             "DEFAULT_BRANCH": "main",
+            "INCLUDE_PRERELEASES": "true",
         },
         clear=False,
     ):
@@ -57,10 +58,11 @@ class WorkflowStructureTests(unittest.TestCase):
     def test_embedded_python_compiles(self) -> None:
         compile(embedded_python(), "embedded-mirror.py", "exec")
 
-    def test_only_two_configuration_placeholders_are_used(self) -> None:
+    def test_only_configuration_placeholders_are_used(self) -> None:
         text = workflow_text()
         self.assertEqual(text.count("<OWNER>/<REPO>"), 1)
         self.assertEqual(text.count("<DEFAULT_BRANCH>"), 1)
+        self.assertEqual(text.count("<INCLUDE_PRERELEASES>"), 1)
         self.assertNotIn("<REPO>", text.replace("<OWNER>/<REPO>", ""))
 
     def test_reliability_controls_exist(self) -> None:
@@ -155,6 +157,7 @@ class FakeGitHub:
             "prerelease": False,
             "draft": False,
         }
+        self.upstream_releases = [self.upstream_release]
         self.upstream_assets = [
             {
                 "name": name,
@@ -184,7 +187,7 @@ class FakeGitHub:
         if rest[:3] == ("api", "--paginate", "--slurp"):
             endpoint = rest[3]
             if endpoint == "repos/upstream/demo/releases?per_page=100":
-                return self.ok(json.dumps([self.releases]))
+                return self.ok(json.dumps([self.upstream_releases]))
             if endpoint == "repos/me/demo/releases?per_page=100":
                 return self.ok(json.dumps([self.releases]))
             if endpoint == "repos/upstream/demo/releases/101/assets?per_page=100":
@@ -335,6 +338,23 @@ class ReleaseFlowTests(unittest.TestCase):
         self.assertTrue(fake.releases[0]["draft"])
         self.assertNotIn("published verified mirror release", stdout)
         self.assertIn("simulated upload failure", stderr)
+
+    def test_stable_only_mode_skips_newer_prerelease(self) -> None:
+        fake = FakeGitHub()
+        prerelease = dict(fake.upstream_release)
+        prerelease.update(
+            id=102,
+            tag_name="v2.0.0-beta.1",
+            name="v2.0.0 beta",
+            prerelease=True,
+        )
+        fake.upstream_releases = [prerelease, fake.upstream_release]
+        self.environment["INCLUDE_PRERELEASES"] = "false"
+
+        code, stdout, stderr = self.invoke(fake)
+        self.assertEqual(code, 0, stderr)
+        self.assertEqual([release["tag_name"] for release in fake.releases], ["v1.2.3"])
+        self.assertFalse(fake.releases[0]["prerelease"])
 
     def test_leading_dash_release_tag_is_rejected_before_any_release_call(self) -> None:
         fake = FakeGitHub()

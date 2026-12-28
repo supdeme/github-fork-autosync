@@ -14,9 +14,12 @@ ROOT = Path(__file__).resolve().parents[1]
 TEMPLATE = ROOT / "skills" / "github-fork-autosync" / "references" / "sync-upstream.yml"
 UPSTREAM_VALUE = "<OWNER>/<REPO>"
 BRANCH_VALUE = "<DEFAULT_BRANCH>"
+PRERELEASE_VALUE = "<INCLUDE_PRERELEASES>"
 WORKFLOW_RELATIVE_PATH = Path(".github") / "workflows" / "sync-upstream.yml"
 UPSTREAM_LINE = "      UPSTREAM: <OWNER>/<REPO>"
 BRANCH_LINE = "      DEFAULT_BRANCH: <DEFAULT_BRANCH>"
+PRERELEASE_LINE = "      INCLUDE_PRERELEASES: <INCLUDE_PRERELEASES>"
+UPSTREAM_URL_LINE = "# Upstream-URL: __UPSTREAM_URL__"
 
 
 def validate_inputs(upstream: str, branch: str) -> None:
@@ -41,17 +44,28 @@ def validate_inputs(upstream: str, branch: str) -> None:
             raise ValueError("分支名不是合法的 Git 引用")
 
 
-def render_workflow(upstream: str, branch: str) -> str:
+def render_workflow(upstream: str, branch: str, include_prereleases: bool = True) -> str:
     validate_inputs(upstream, branch)
     template = TEMPLATE.read_text(encoding="utf-8")
-    if template.count(UPSTREAM_LINE) != 1 or template.count(BRANCH_LINE) != 1:
+    if (
+        template.count(UPSTREAM_LINE) != 1
+        or template.count(BRANCH_LINE) != 1
+        or template.count(PRERELEASE_LINE) != 1
+        or template.count(UPSTREAM_URL_LINE) != 1
+    ):
         raise RuntimeError("模板中的配置占位符数量异常")
     rendered = template.replace(
         UPSTREAM_LINE, f"      UPSTREAM: {json.dumps(upstream, ensure_ascii=False)}"
     ).replace(
         BRANCH_LINE, f"      DEFAULT_BRANCH: {json.dumps(branch, ensure_ascii=False)}"
+    ).replace(
+        PRERELEASE_LINE,
+        f"      INCLUDE_PRERELEASES: {json.dumps('true' if include_prereleases else 'false')}",
+    ).replace(
+        UPSTREAM_URL_LINE,
+        f"# Upstream-URL: https://github.com/{upstream}",
     )
-    if UPSTREAM_VALUE in rendered or BRANCH_VALUE in rendered:
+    if any(value in rendered for value in (UPSTREAM_VALUE, BRANCH_VALUE, PRERELEASE_VALUE)):
         raise RuntimeError("模板仍包含未替换的占位符")
     return rendered.replace("\r\n", "\n")
 
@@ -63,7 +77,7 @@ def write_text_lf(path: Path, text: str) -> None:
 
 
 def command_render(args: argparse.Namespace) -> int:
-    rendered = render_workflow(args.upstream, args.branch)
+    rendered = render_workflow(args.upstream, args.branch, include_prereleases=not args.stable_only)
     if args.output:
         write_text_lf(Path(args.output), rendered)
         print(f"已生成 {args.output}")
@@ -79,7 +93,7 @@ def command_install(args: argparse.Namespace) -> int:
     if not repository.is_dir():
         raise ValueError(f"目标目录不存在：{repository}")
     destination = repository / WORKFLOW_RELATIVE_PATH
-    rendered = render_workflow(args.upstream, args.branch)
+    rendered = render_workflow(args.upstream, args.branch, include_prereleases=not args.stable_only)
 
     if destination.exists():
         existing = destination.read_text(encoding="utf-8-sig").replace("\r\n", "\n")
@@ -103,6 +117,7 @@ def build_parser() -> argparse.ArgumentParser:
     render = subparsers.add_parser("render", help="把模板渲染为完整工作流")
     render.add_argument("--upstream", required=True, help="上游仓库 owner/repo")
     render.add_argument("--branch", default="main", help="要同步的分支，默认 main")
+    render.add_argument("--stable-only", action="store_true", help="只镜像最新稳定版，跳过 prerelease")
     render.add_argument("--output", help="输出文件；省略时写到标准输出")
     render.set_defaults(handler=command_render)
 
@@ -110,6 +125,7 @@ def build_parser() -> argparse.ArgumentParser:
     install.add_argument("--repo", required=True, help="本地 Fork 仓库目录")
     install.add_argument("--upstream", required=True, help="上游仓库 owner/repo")
     install.add_argument("--branch", default="main", help="要同步的分支，默认 main")
+    install.add_argument("--stable-only", action="store_true", help="只镜像最新稳定版，跳过 prerelease")
     install.add_argument("--force", action="store_true", help="覆盖已有且内容不同的工作流")
     install.set_defaults(handler=command_install)
     return parser

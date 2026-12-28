@@ -1,75 +1,414 @@
-# 复制到 fork 仓库的 .github/workflows/sync-upstream.yml
-# 把 <OWNER>/<REPO> 换成上游仓库；把 <DEFAULT_BRANCH> 换成要同步的分支（通常是 main）
-# 方案：快照对齐 + 保留 fork 自己的 workflow 目录（GITHUB_TOKEN 没有 workflows 权限，见 SKILL.md §8.21）
+# 复制到 Fork 仓库的 .github/workflows/sync-upstream.yml。
+# 只需替换下面两个值：
+#   <OWNER>/<REPO>     上游仓库，例如 torvalds/linux
+#   <DEFAULT_BRANCH>   要同步的分支，通常是 main
 name: Sync fork with upstream
 
 on:
   schedule:
-    - cron: "17 3 * * *"   # UTC 03:17 = 北京 11:17
+    - cron: "17 3 * * *"   # UTC 03:17 = 北京时间 11:17
   workflow_dispatch:
 
 permissions:
   contents: write
 
+# 定时任务与手动任务共用同一组，避免同时 push 或重复操作 Release。
+concurrency:
+  group: fork-autosync-${{ github.repository }}
+  cancel-in-progress: false
+
 jobs:
   sync:
     runs-on: ubuntu-latest
+    timeout-minutes: 120
+    env:
+      UPSTREAM: <OWNER>/<REPO>
+      DEFAULT_BRANCH: <DEFAULT_BRANCH>
     steps:
+      - name: Validate configuration
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "$UPSTREAM" == *"<"* || "$DEFAULT_BRANCH" == *"<"* ]]; then
+            echo "::error::请先把 UPSTREAM 和 DEFAULT_BRANCH 的占位符替换为真实值"
+            exit 1
+          fi
+          if [[ ! "$UPSTREAM" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]]; then
+            echo "::error::UPSTREAM 必须为 owner/repo 格式：$UPSTREAM"
+            exit 1
+          fi
+          if [[ -z "$DEFAULT_BRANCH" ]]; then
+            echo "::error::DEFAULT_BRANCH 不能为空"
+            exit 1
+          fi
+
       - name: Checkout fork
         uses: actions/checkout@v7
         with:
-          fetch-depth: 0
+          ref: ${{ env.DEFAULT_BRANCH }}
+          # 快照同步只需要 Fork 当前 HEAD，不需要完整历史。
+          fetch-depth: 1
 
       - name: Align repo with upstream (keep fork workflows)
+        shell: bash
         run: |
           set -euo pipefail
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git remote add upstream https://github.com/<OWNER>/<REPO>.git
-          git fetch --depth=1 upstream <DEFAULT_BRANCH>
+          git remote add upstream "https://github.com/${UPSTREAM}.git"
+          git fetch --depth=1 upstream "$DEFAULT_BRANCH"
           BEFORE=$(git rev-parse HEAD)
           UPSTREAM_SHA=$(git rev-parse FETCH_HEAD)
+
+          # 用上游整棵树覆盖暂存区和工作区；上游已删除的文件也会被删除。
           git read-tree -u --reset FETCH_HEAD
+
+          # GITHUB_TOKEN 无权修改 .github/workflows，因此保留 Fork 自己的版本。
           rm -rf .github/workflows
           git checkout "$BEFORE" -- .github/workflows 2>/dev/null || true
           git add -A
+
           if git diff --cached --quiet; then
             echo "already up to date with upstream $UPSTREAM_SHA"
             exit 0
           fi
-          git commit -m "chore(sync): align with upstream ${UPSTREAM_SHA:0:7}"
-          git push origin HEAD:<DEFAULT_BRANCH>
 
-      # 把上游最新 Release 的 tag + 全部附件镜像到自己的仓库；上游没有 Release 时自动跳过，绝不自己打包。
-      - name: Mirror latest upstream release (tags + assets)
+          git commit \
+            -m "chore(sync): align with upstream ${UPSTREAM_SHA:0:7}" \
+            -m "Upstream-Repository: ${UPSTREAM}" \
+            -m "Upstream-Commit: ${UPSTREAM_SHA}"
+          git push origin "HEAD:${DEFAULT_BRANCH}"
+          echo "synced fork snapshot to upstream $UPSTREAM_SHA"
+
+      # 默认只镜像上游最新一个已发布 Release。镜像过程可恢复：先下载并计算校验值，
+      # 再创建草稿、上传并核对远端，全部通过后才发布。上传失败不会留下“已发布但缺附件”的镜像。
+      - name: Mirror latest upstream release (verified, resumable)
+        shell: bash
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ github.token }}
+          TARGET_REPOSITORY: ${{ github.repository }}
         run: |
-          UPSTREAM=<OWNER>/<REPO>
-          TAG=$(gh release list --repo "$UPSTREAM" --limit 1 --json tagName -q '.[0].tagName' 2>/dev/null || true)
-          if [ -z "$TAG" ]; then
-            echo "upstream has no releases, skip mirroring"
-            exit 0
-          fi
-          echo "upstream latest release tag: $TAG"
-          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            echo "already mirrored: $TAG"
-            exit 0
-          fi
-          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" \
-            --title "<REPO> $TAG（镜像备份）" \
-            --notes "镜像自 $UPSTREAM 的 $TAG 发布包。文件名与内容均未改动。" \
-            --latest
-          mkdir -p /tmp/assets
-          gh release download "$TAG" --repo "$UPSTREAM" --dir /tmp/assets --pattern "*" || true
-          COUNT=$(ls -1 /tmp/assets 2>/dev/null | wc -l)
-          if [ "$COUNT" -gt 0 ]; then
-            # 资产多时每 8 个一批上传
-            find /tmp/assets -maxdepth 1 -type f | sort | split -l 8 - /tmp/chunk_
-            for c in /tmp/chunk_*; do
-              gh release upload "$TAG" $(tr '\n' ' ' < "$c") --repo "$GITHUB_REPOSITORY" --clobber || true
-            done
-            echo "uploaded assets: $COUNT"
-          else
-            echo "no assets to upload"
-          fi
+          python3 - <<'PY'
+          import hashlib
+          import json
+          import os
+          import subprocess
+          import sys
+          import tempfile
+          import time
+          from pathlib import Path
+
+          UPSTREAM = os.environ["UPSTREAM"]
+          TARGET = os.environ["TARGET_REPOSITORY"]
+          MANIFEST_NAME = "fork-autosync-manifest.json"
+          BATCH_SIZE = 8
+
+
+          class CommandError(RuntimeError):
+              pass
+
+
+          def gh(*args, attempts=3):
+              """调用 gh CLI；只对可安全重试的操作重试。"""
+              last_error = None
+              for attempt in range(1, attempts + 1):
+                  proc = subprocess.run(
+                      ["gh", *map(str, args)],
+                      text=True,
+                      capture_output=True,
+                      check=False,
+                  )
+                  if proc.returncode == 0:
+                      return proc.stdout
+                  last_error = (proc.stderr or proc.stdout).strip()
+                  if attempt < attempts:
+                      delay = 2 ** attempt
+                      print(f"gh 调用失败，{delay} 秒后重试（{attempt}/{attempts}）：{last_error}")
+                      time.sleep(delay)
+              raise CommandError(f"gh {' '.join(map(str, args[:3]))} 失败：{last_error}")
+
+
+          def gh_json(*args, attempts=3):
+              return json.loads(gh(*args, attempts=attempts))
+
+
+          def paginated(endpoint):
+              pages = gh_json("api", "--paginate", "--slurp", endpoint)
+              if not isinstance(pages, list):
+                  raise CommandError(f"分页 API 返回格式异常：{endpoint}")
+              return [item for page in pages for item in page]
+
+
+          def sha256_file(path):
+              digest = hashlib.sha256()
+              with path.open("rb") as handle:
+                  for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+                      digest.update(chunk)
+              return "sha256:" + digest.hexdigest()
+
+
+          def normalized_digest(value):
+              return str(value or "").strip().lower()
+
+
+          def find_release(repository, tag):
+              releases = paginated(f"repos/{repository}/releases?per_page=100")
+              matches = [release for release in releases if release.get("tag_name") == tag]
+              if len(matches) > 1:
+                  raise CommandError(f"{repository} 中存在多个同名 Release：{tag}")
+              return matches[0] if matches else None
+
+
+          def expected_map(expected):
+              return {item["name"]: item for item in expected}
+
+
+          def audit_metadata(release, expected, require_digest):
+              """核对远端 Release 附件；返回问题、缺少 digest 的附件、额外附件。"""
+              problems = []
+              unknown_digests = []
+              wanted = expected_map(expected)
+              actual = {}
+              for asset in release.get("assets", []):
+                  name = asset.get("name")
+                  if name in actual:
+                      problems.append(f"远端存在重复附件：{name}")
+                  actual[name] = asset
+
+              for name, want in wanted.items():
+                  got = actual.get(name)
+                  if got is None:
+                      problems.append(f"缺少附件：{name}")
+                      continue
+                  if int(got.get("size", -1)) != int(want["size"]):
+                      problems.append(
+                          f"附件大小不符：{name}（期望 {want['size']}，实际 {got.get('size')}）"
+                      )
+                      continue
+                  state = got.get("state")
+                  if state is not None and state != "uploaded":
+                      problems.append(f"附件尚未上传完成：{name}（state={state}）")
+                      continue
+                  got_digest = normalized_digest(got.get("digest"))
+                  if got_digest:
+                      if got_digest != want["sha256"]:
+                          problems.append(f"附件 SHA-256 不符：{name}")
+                  elif require_digest:
+                      problems.append(f"远端未返回 SHA-256：{name}")
+                  else:
+                      unknown_digests.append(name)
+
+              extras = sorted(name for name in actual if name not in wanted)
+              if extras:
+                  problems.append("存在非镜像附件：" + ", ".join(map(str, extras)))
+              return problems, unknown_digests, extras
+
+
+          def verify_downloaded(repository, tag, expected, destination):
+              destination.mkdir(parents=True, exist_ok=False)
+              gh(
+                  "release",
+                  "download",
+                  tag,
+                  "--repo",
+                  repository,
+                  "--dir",
+                  str(destination),
+                  "--pattern",
+                  "*",
+                  "--clobber",
+              )
+              problems = []
+              for item in expected:
+                  path = destination / item["name"]
+                  if not path.is_file():
+                      problems.append(f"回读时缺少附件：{item['name']}")
+                  elif path.stat().st_size != int(item["size"]):
+                      problems.append(f"回读时大小不符：{item['name']}")
+                  elif sha256_file(path) != item["sha256"]:
+                      problems.append(f"回读时 SHA-256 不符：{item['name']}")
+              return problems
+
+
+          def create_draft(upstream_repo, tag, upstream_release, notes):
+              args = [
+                  "release",
+                  "create",
+                  tag,
+                  "--repo",
+                  TARGET,
+                  "--draft",
+                  "--target",
+                  os.environ["DEFAULT_BRANCH"],
+                  "--title",
+                  f"{upstream_repo} {tag}（自动镜像备份）",
+                  "--notes",
+                  notes,
+              ]
+              if upstream_release.get("prerelease"):
+                  args.append("--prerelease")
+              gh(*args, attempts=1)
+
+
+          def main():
+              with tempfile.TemporaryDirectory(prefix="fork-autosync-") as temp:
+                  work = Path(temp)
+
+                  # 1. 选取上游最新一个“已发布”Release；草稿不算。
+                  latest = gh_json("api", f"repos/{UPSTREAM}/releases?per_page=1")
+                  if not latest:
+                      print("upstream has no published releases, skip mirroring")
+                      return
+                  upstream_release = gh_json("api", f"repos/{UPSTREAM}/releases/{latest[0]['id']}")
+                  tag = upstream_release["tag_name"]
+                  upstream_assets = paginated(
+                      f"repos/{UPSTREAM}/releases/{upstream_release['id']}/assets?per_page=100"
+                  )
+                  print(f"upstream latest published release: {tag} ({len(upstream_assets)} assets)")
+
+                  # 2. 下载上游附件并计算 SHA-256。若上游提供了 digest，必须与本地计算结果一致。
+                  stage = work / "upstream-assets"
+                  stage.mkdir()
+                  if upstream_assets:
+                      gh(
+                          "release",
+                          "download",
+                          tag,
+                          "--repo",
+                          UPSTREAM,
+                          "--dir",
+                          str(stage),
+                          "--pattern",
+                          "*",
+                          "--clobber",
+                      )
+
+                  verified_assets = []
+                  for asset in sorted(upstream_assets, key=lambda item: item["name"]):
+                      name = asset["name"]
+                      if name == MANIFEST_NAME:
+                          raise CommandError(f"上游附件名与镜像清单冲突：{MANIFEST_NAME}")
+                      path = stage / name
+                      if not path.is_file():
+                          raise CommandError(f"上游下载后缺少附件：{name}")
+                      if path.stat().st_size != int(asset["size"]):
+                          raise CommandError(f"上游下载后大小不符：{name}")
+                      digest = sha256_file(path)
+                      reported = normalized_digest(asset.get("digest"))
+                      if reported and reported != digest:
+                          raise CommandError(f"上游附件 digest 与本地 SHA-256 不符：{name}")
+                      verified_assets.append(
+                          {"name": name, "size": int(asset["size"]), "sha256": digest}
+                      )
+
+                  # 3. 生成内容确定的来源清单，重复运行不会因为它变化而反复上传。
+                  upstream_body = upstream_release.get("body") or ""
+                  manifest = {
+                      "schema": 1,
+                      "generator": "github-fork-autosync-v2.1",
+                      "source_repository": UPSTREAM,
+                      "upstream_release_id": upstream_release["id"],
+                      "tag": tag,
+                      "upstream_title": upstream_release.get("name") or "",
+                      "upstream_url": upstream_release.get("html_url") or "",
+                      "published_at": upstream_release.get("published_at"),
+                      "prerelease": bool(upstream_release.get("prerelease")),
+                      "upstream_body": upstream_body,
+                      "assets": verified_assets,
+                  }
+                  manifest_bytes = (
+                      json.dumps(manifest, ensure_ascii=False, indent=2, sort_keys=True) + "\n"
+                  ).encode("utf-8")
+                  manifest_path = work / MANIFEST_NAME
+                  manifest_path.write_bytes(manifest_bytes)
+                  expected = [
+                      *verified_assets,
+                      {
+                          "name": MANIFEST_NAME,
+                          "size": len(manifest_bytes),
+                          "sha256": "sha256:" + hashlib.sha256(manifest_bytes).hexdigest(),
+                      },
+                  ]
+
+                  # 4. 已完整发布的镜像直接跳过；使用内容寻址的 digest 校验。
+                  existing = find_release(TARGET, tag)
+                  if existing and not existing.get("draft"):
+                      problems, unknown, _ = audit_metadata(existing, expected, require_digest=False)
+                      if not problems:
+                          if unknown:
+                              print("远端未返回全部 digest，回读镜像附件核对 SHA-256")
+                              problems = verify_downloaded(TARGET, tag, expected, work / "existing-check")
+                          if not problems:
+                              print(f"already mirrored and verified: {tag}")
+                              return
+                      print("现有镜像需要修复：" + "；".join(problems))
+
+                  # 5. 新镜像先建草稿；旧版遗留的不完整 Release 则就地补齐。
+                  if existing is None:
+                      upstream_repo = UPSTREAM.split("/", 1)[1]
+                      notes = (
+                          f"自动镜像自 https://github.com/{UPSTREAM} 的 `{tag}` 发布。\n\n"
+                          "上游附件的文件名和内容保持不变；完整 SHA-256 与来源信息见 "
+                          f"`{MANIFEST_NAME}`。此页由 Fork 自动同步，不是上游官方发布页。"
+                      )
+                      create_draft(upstream_repo, tag, upstream_release, notes)
+                      existing = find_release(TARGET, tag)
+                      if existing is None:
+                          raise CommandError(f"创建草稿后未找到目标 Release：{tag}")
+                      print(f"created draft mirror release: {tag}")
+
+                  # 6. 分批上传全部已校验附件和来源清单；--clobber 使重试与修复保持幂等。
+                  upload_paths = [stage / item["name"] for item in verified_assets]
+                  upload_paths.append(manifest_path)
+                  for start in range(0, len(upload_paths), BATCH_SIZE):
+                      batch = upload_paths[start : start + BATCH_SIZE]
+                      gh(
+                          "release",
+                          "upload",
+                          tag,
+                          *map(str, batch),
+                          "--repo",
+                          TARGET,
+                          "--clobber",
+                      )
+                  print(f"uploaded {len(upload_paths)} files to mirror release")
+
+                  # 7. 上传后必须通过远端元数据核对，才允许草稿转为公开发布。
+                  existing = find_release(TARGET, tag)
+                  problems, unknown, _ = audit_metadata(existing, expected, require_digest=True)
+                  if problems:
+                      raise CommandError("上传后校验失败，保留草稿等待重试：" + "；".join(problems))
+
+                  if existing.get("draft"):
+                      is_prerelease = bool(upstream_release.get("prerelease"))
+                      gh(
+                          "api",
+                          "--method",
+                          "PATCH",
+                          f"repos/{TARGET}/releases/{existing['id']}",
+                          "-f",
+                          "draft=false",
+                          "-f",
+                          "prerelease=" + ("true" if is_prerelease else "false"),
+                          "-f",
+                          "make_latest=" + ("false" if is_prerelease else "true"),
+                      )
+                      print(f"published verified mirror release: {tag}")
+
+                  # 8. 发布后再核对一次；若平台未返回 digest，则回读附件计算 SHA-256。
+                  existing = find_release(TARGET, tag)
+                  problems, unknown, _ = audit_metadata(existing, expected, require_digest=False)
+                  if not problems and unknown:
+                      problems = verify_downloaded(TARGET, tag, expected, work / "final-check")
+                  if problems:
+                      raise CommandError("最终校验失败：" + "；".join(problems))
+                  print(f"mirror verified: {tag} ({len(verified_assets)} upstream assets + manifest)")
+
+
+          if __name__ == "__main__":
+              try:
+                  main()
+              except Exception as error:
+                  print(f"::error::{error}", file=sys.stderr)
+                  sys.exit(1)
+          PY

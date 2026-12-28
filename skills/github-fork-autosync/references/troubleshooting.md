@@ -11,6 +11,7 @@
 - `分支名不能包含 GitHub Actions 表达式标记` 或 `分支名不是合法的 Git 引用`：使用 `fork_autosync.py install/render` 重新生成，不要手工放宽校验或把 `${{...}}` 写进配置。
 - Actions 左侧没有工作流：确认文件路径是 `.github/workflows/sync-upstream.yml`，且文件在 Fork 默认分支上。
 - YAML 报无效：优先用 `scripts/fork_autosync.py install` 生成；手工粘贴若破坏缩进，用上传文件而不是网页编辑器键盘注入。
+- `# Upstream-URL: __UPSTREAM_URL__` 仍存在：手工安装时把整行替换为 `# Upstream-URL: https://github.com/owner/repo`，或用 `fork_autosync.py render/install` 重新生成。
 - 上游默认分支不是 `main`：改 `DEFAULT_BRANCH`；如果 Fork 默认分支不同，确保默认分支也有同一份工作流文件以完成注册。
 
 ## 源码同步
@@ -36,6 +37,9 @@
 - `已发布镜像的来源清单缺失或过期，只刷新生成清单`：上游只改了标题、说明或预发布标记，或旧镜像缺少清单。`--clobber` 仅作用于工具生成的 `fork-autosync-manifest.json`，不会覆盖任何上游附件。
 - `增量上传后发现同名附件状态不一致，拒绝覆盖`：增量上传失败后回读发现同名附件不完整或摘要异常。保留现场并人工检查，不要改成 `--clobber` 重跑。
 - `已发布镜像与上游不一致，拒绝使用 --clobber 自动覆盖`：已有附件大小、状态或哈希异常。保留现场并人工比对，必要时发布一个全新的修正镜像。
+- `上游 Release 在下载期间发生变化`：下载前后读取到的 Release/附件 ID、大小、状态或 digest 不同。直接重跑即可；不要删除已下载临时目录或复用旧 manifest，工作流会重新获取一致快照。
+- `runner 可用磁盘不足`：附件总量加 256 MiB 安全预留超过 runner 可用空间。换用更大 runner、减少单个 Release 附件，或在下载前人工评估；不要删除安全预留后硬跑。
+- `updated published mirror release metadata`：附件校验通过后已把已发布镜像的 `prerelease` / `make_latest` 同步到上游状态，这是正常的元数据修复。
 - `上传后校验失败，保留草稿等待重试`：远端附件不齐、大小/digest 不符或 API 未返回 digest。不要手动点发布；重跑允许幂等覆盖。
 - `存在非镜像附件`：镜像 Release 里有上游清单之外的文件。工作流不会删除它；让用户决定删除额外文件或改用手工维护的 Release。
 - `上游附件 digest 与本地 SHA-256 不符`：下载内容损坏或上游元数据异常。任务会在创建草稿前失败，不要跳过校验。
@@ -44,11 +48,20 @@
 
 ## Actions 触发与账号
 
+- `refusing to allow an OAuth App to create or update workflow ... without workflow scope`：本机 `gh` Token 只有 `repo` scope。执行 `gh auth refresh -h github.com -s workflow`，重新确认 `gh auth status` 后重试；GitHub App/PAT 则需要 Contents 与 Workflows 写权限。
+- `Actions has been disabled for this repository`（HTTP 422），但 `actions/permissions` 仍显示 `enabled: true`、workflow 显示 `active`：这是 GitHub 在公共 Fork 上设置的独立 Fork 级禁用。先在 Actions 页面禁用所有不需要的继承工作流，只保留 `Sync fork with upstream`，再由仓库所有者点击 “I understand my workflows, go ahead and re-enable them”。该状态不能被 permissions API 清除，不要反复 PUT 权限或重复派发。
 - 手动 **Run workflow** 报 `Workflow details could not be loaded`：用 `gh run list` 或 REST API 核对是否真的生成 run；不要依赖不稳定的弹窗坐标反复点。
 - 运行排队很久：顶部 concurrency 会把同仓库任务串行，等前一个上传结束。不要连续手动触发一堆相同任务。
 - 60 天没有仓库活动后定时任务停了：上游恢复更新时到 Actions 手动运行一次；稳定不变的归档没有必要制造空提交保活。
 - 上游 workflow 发失败邮件：Fork 保留了旧 CI/发布流程，任务可能缺密钥。检查并禁用不需要的上游 workflow，只保留本同步任务。
 - Fork 无法改私有：按 GitHub 规则离开 Fork 网络或改用 Import；之后同步逻辑仍可运行，但页面不再有 Sync fork。
+
+## 旧镜像标题迁移
+
+- 先运行 `python scripts/fork_autosync.py migrate-release-title --repo owner/repo --tag TAG`。没有 `--apply` 时只打印旧标题、标准标题和校验结果，不修改 GitHub。
+- 该命令只接受已知旧后缀 `（镜像备份）`、`(mirror)`，并要求旧标题匹配上游标题、上游仓库名或目标仓库名，Release 说明包含上游 `owner/repo` 与镜像来源词。
+- 它要求上游附件全部存在、大小一致、可用的 digest 一致，且目标没有除 `fork-autosync-manifest.json` 外的额外附件；草稿、人工 Release、缺附件或摘要异常都会被拒绝。
+- 校验通过并人工确认 dry-run 输出后加 `--apply`。命令只 PATCH 标题，不改附件、说明、tag 或发布状态。
 
 ## 验收 API 提示
 

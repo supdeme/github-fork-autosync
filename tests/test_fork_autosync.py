@@ -1,9 +1,12 @@
 from __future__ import annotations
 
+import contextlib
 import importlib.util
+import io
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -87,6 +90,141 @@ class InstallTests(unittest.TestCase):
             )
             self.assertEqual(code, 0)
             self.assertIn('UPSTREAM: "acme/widget"', destination.read_text(encoding="utf-8"))
+
+
+class ReleaseMigrationTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.upstream_release = {"tag_name": "v1.2.3", "name": "Widget 1.2.3"}
+        self.upstream_assets = [
+            {"name": "widget.zip", "size": 10, "digest": "sha256:aa", "state": "uploaded"}
+        ]
+        self.target_assets = [
+            {"name": "widget.zip", "size": 10, "digest": "sha256:aa", "state": "uploaded"},
+            {"name": "fork-autosync-manifest.json", "size": 2, "state": "uploaded"},
+        ]
+
+    def target_release(self, title: str = "widget v1.2.3 (mirror)") -> dict:
+        return {
+            "tag_name": "v1.2.3",
+            "name": title,
+            "draft": False,
+            "body": "Mirror of acme/widget release v1.2.3.",
+        }
+
+    def migrate(self, release: dict, target_assets: list[dict] | None = None) -> str:
+        return fork_autosync.validate_legacy_release_migration(
+            release,
+            self.upstream_release,
+            self.target_assets if target_assets is None else target_assets,
+            self.upstream_assets,
+            "me/widget",
+            "acme/widget",
+            "v1.2.3",
+        )
+
+    def test_accepts_known_legacy_titles_and_preserves_manifest_exception(self) -> None:
+        for title in ("widget v1.2.3 (mirror)", "Widget 1.2.3（镜像备份）"):
+            with self.subTest(title=title):
+                self.assertEqual(self.migrate(self.target_release(title)), "widget v1.2.3（自动镜像备份）")
+
+    def test_rejects_unrecognized_title_or_missing_source_body(self) -> None:
+        with self.assertRaises(ValueError):
+            self.migrate(self.target_release("手工发布"))
+        release = self.target_release()
+        release["body"] = "手工说明"
+        with self.assertRaises(ValueError):
+            self.migrate(release)
+
+    def test_rejects_missing_mismatched_or_extra_assets(self) -> None:
+        with self.assertRaises(ValueError):
+            self.migrate(self.target_release(), target_assets=[])
+        wrong_size = [dict(self.target_assets[0], size=9), self.target_assets[1]]
+        with self.assertRaises(ValueError):
+            self.migrate(self.target_release(), wrong_size)
+        wrong_digest = [dict(self.target_assets[0], digest="sha256:bb"), self.target_assets[1]]
+        with self.assertRaises(ValueError):
+            self.migrate(self.target_release(), wrong_digest)
+        extra = [*self.target_assets, {"name": "extra.bin", "size": 1, "state": "uploaded"}]
+        with self.assertRaises(ValueError):
+            self.migrate(self.target_release(), extra)
+
+    def test_rejects_draft_or_already_canonical_release(self) -> None:
+        release = self.target_release()
+        release["draft"] = True
+        with self.assertRaises(ValueError):
+            self.migrate(release)
+        with self.assertRaises(ValueError):
+            self.migrate(self.target_release("widget v1.2.3（自动镜像备份）"))
+
+
+class ReleaseMigrationCommandTests(unittest.TestCase):
+    def fixtures(self):
+        target = {
+            "id": 901,
+            "tag_name": "v1.2.3",
+            "name": "widget v1.2.3 (mirror)",
+            "draft": False,
+            "body": "Mirror of acme/widget release v1.2.3.",
+        }
+        upstream = {"id": 902, "tag_name": "v1.2.3", "name": "Widget 1.2.3"}
+        upstream_assets = [
+            {"name": "widget.zip", "size": 10, "digest": "sha256:aa", "state": "uploaded"}
+        ]
+        target_assets = [
+            {"name": "widget.zip", "size": 10, "digest": "sha256:aa", "state": "uploaded"}
+        ]
+        return target, upstream, target_assets, upstream_assets
+
+    def test_migration_is_dry_run_until_apply(self) -> None:
+        target, upstream, target_assets, upstream_assets = self.fixtures()
+        calls: list[tuple[str, str, dict | None]] = []
+
+        def fake_json(endpoint: str, method: str = "GET", payload: dict | None = None) -> dict:
+            calls.append((method, endpoint, payload))
+            if endpoint == "repos/me/widget":
+                return {"parent": {"full_name": "acme/widget"}}
+            if endpoint == "repos/me/widget/releases/tags/v1.2.3":
+                return target
+            if endpoint == "repos/acme/widget/releases/tags/v1.2.3":
+                return upstream
+            if method == "PATCH" and endpoint == "repos/me/widget/releases/901":
+                return dict(target, name="widget v1.2.3（自动镜像备份）")
+            raise AssertionError((method, endpoint))
+
+        def fake_pages(endpoint: str) -> list[dict]:
+            return target_assets if endpoint.startswith("repos/me/widget/") else upstream_assets
+
+        output = io.StringIO()
+        with mock.patch.object(fork_autosync, "gh_api_json", side_effect=fake_json):
+            with mock.patch.object(fork_autosync, "gh_api_paginated", side_effect=fake_pages):
+                with contextlib.redirect_stdout(output):
+                    code = fork_autosync.main(
+                        ["migrate-release-title", "--repo", "me/widget", "--tag", "v1.2.3"]
+                    )
+        self.assertEqual(code, 0)
+        self.assertFalse(any(method == "PATCH" for method, _, _ in calls))
+        self.assertIn("dry-run", output.getvalue())
+
+        calls.clear()
+        with mock.patch.object(fork_autosync, "gh_api_json", side_effect=fake_json):
+            with mock.patch.object(fork_autosync, "gh_api_paginated", side_effect=fake_pages):
+                with contextlib.redirect_stdout(io.StringIO()):
+                    code = fork_autosync.main(
+                        [
+                            "migrate-release-title",
+                            "--repo",
+                            "me/widget",
+                            "--tag",
+                            "v1.2.3",
+                            "--apply",
+                        ]
+                    )
+        self.assertEqual(code, 0)
+        patches = [(endpoint, payload) for method, endpoint, payload in calls if method == "PATCH"]
+        self.assertEqual(
+            patches,
+            [("repos/me/widget/releases/901", {"name": "widget v1.2.3（自动镜像备份）"})],
+        )
 
 
 if __name__ == "__main__":

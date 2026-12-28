@@ -1,5 +1,16 @@
 # 变更记录
 
+## v2.2.0
+
+- 预检与排错手册补充：本机 `gh` 必须有 `workflow` scope；公共 Fork 可能被 GitHub 以独立开关禁用整个 Actions，即使 permissions API 仍返回 enabled，网页需要仓库所有者显式重新启用。
+- 新增 `fork_autosync.py migrate-release-title`：默认 dry-run，验证已知旧标题、原库来源说明、上游附件名称/大小/digest 后，显式 `--apply` 才迁移到标准标题。
+- 已发布镜像在最终校验通过后同步上游 `prerelease` 与 `make_latest` 状态；manifest 和 GitHub Release 标记不再不一致。
+- 下载上游附件前后重新读取 Release 与附件快照，比较 Release ID、tag、附件 ID、大小、状态和 digest，发现并发变化立即放弃本次运行。
+- 草稿可见性等待改用按 tag 查询单个 Release，避免每轮分页读取全部历史 Release。
+- 下载前校验附件总大小并预留 256 MiB runner 空间，容量不足时提前失败。
+- 手动模板说明明确要求替换 `# Upstream-URL: __UPSTREAM_URL__`。
+- 测试扩充到 40 项，新增旧标题迁移安全校验与 dry-run/apply 门禁、下载期间上游变更、已发布 prerelease 状态同步和磁盘容量预检。
+
 ## v2.1.4
 
 - 创建草稿后增加 Release 列表最终一致性等待：以 2、4、8 秒递增间隔最多回查 6 次，避免 GitHub 已创建草稿但列表 API 短暂不可见时误报失败。

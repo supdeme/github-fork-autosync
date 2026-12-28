@@ -6,8 +6,10 @@ from __future__ import annotations
 import argparse
 import json
 import re
+import subprocess
 import sys
 from pathlib import Path
+from urllib.parse import quote
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -20,11 +22,18 @@ UPSTREAM_LINE = "      UPSTREAM: <OWNER>/<REPO>"
 BRANCH_LINE = "      DEFAULT_BRANCH: <DEFAULT_BRANCH>"
 PRERELEASE_LINE = "      INCLUDE_PRERELEASES: <INCLUDE_PRERELEASES>"
 UPSTREAM_URL_LINE = "# Upstream-URL: __UPSTREAM_URL__"
+MANIFEST_NAME = "fork-autosync-manifest.json"
+CANONICAL_TITLE_SUFFIX = "（自动镜像备份）"
+LEGACY_TITLE_SUFFIXES = ("（镜像备份）", "(mirror)")
+
+
+def validate_repo_slug(value: str, label: str) -> None:
+    if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", value):
+        raise ValueError(f"{label}必须为 owner/repo 格式，例如 torvalds/linux")
 
 
 def validate_inputs(upstream: str, branch: str) -> None:
-    if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", upstream):
-        raise ValueError("上游仓库必须为 owner/repo 格式，例如 torvalds/linux")
+    validate_repo_slug(upstream, "上游仓库")
     if not branch:
         raise ValueError("分支名不能为空")
     if branch.startswith("-"):
@@ -110,6 +119,175 @@ def command_install(args: argparse.Namespace) -> int:
     return 0
 
 
+def normalized_digest(value: object) -> str:
+    return str(value or "").strip().lower()
+
+
+def validate_legacy_release_migration(
+    target_release: dict,
+    upstream_release: dict,
+    target_assets: list[dict],
+    upstream_assets: list[dict],
+    target_repo: str,
+    upstream_repo: str,
+    tag: str,
+) -> str:
+    """验证旧自动镜像 Release 只改标题不会掩盖附件或来源问题。"""
+    if target_release.get("tag_name") != tag or upstream_release.get("tag_name") != tag:
+        raise ValueError("目标或上游 Release 的 tag 不一致")
+    if target_release.get("draft"):
+        raise ValueError("只迁移已经发布的旧镜像，草稿请先人工确认")
+
+    upstream_repo_name = upstream_repo.rsplit("/", 1)[1]
+    target_repo_name = target_repo.rsplit("/", 1)[1]
+    canonical = f"{upstream_repo_name} {tag}{CANONICAL_TITLE_SUFFIX}"
+    old_title = str(target_release.get("name") or "").strip()
+    if old_title == canonical:
+        raise ValueError("Release 标题已经是当前标准格式")
+
+    matched_suffix = next(
+        (suffix for suffix in LEGACY_TITLE_SUFFIXES if old_title.casefold().endswith(suffix.casefold())),
+        None,
+    )
+    if matched_suffix is None:
+        raise ValueError("旧标题不带已知镜像后缀，拒绝迁移")
+
+    upstream_title = str(upstream_release.get("name") or "").strip()
+    title_separator = " " if matched_suffix == "(mirror)" else ""
+    allowed_titles = {
+        f"{upstream_repo_name} {tag}{title_separator}{matched_suffix}".casefold(),
+        f"{target_repo_name} {tag}{title_separator}{matched_suffix}".casefold(),
+    }
+    if upstream_title:
+        allowed_titles.add(f"{upstream_title}{title_separator}{matched_suffix}".casefold())
+    if old_title.casefold() not in allowed_titles:
+        raise ValueError("旧标题与上游标题、上游仓库名或目标仓库名都不匹配")
+
+    body = str(target_release.get("body") or "").casefold()
+    if upstream_repo.casefold() not in body or not any(marker in body for marker in ("镜像", "mirror")):
+        raise ValueError("Release 说明缺少原库地址或镜像来源标记")
+
+    upstream_by_name: dict[str, dict] = {}
+    for asset in upstream_assets:
+        name = str(asset.get("name") or "")
+        if not name or name in upstream_by_name:
+            raise ValueError(f"上游附件名为空或重复：{name!r}")
+        upstream_by_name[name] = asset
+
+    target_by_name: dict[str, dict] = {}
+    for asset in target_assets:
+        name = str(asset.get("name") or "")
+        if not name or name in target_by_name:
+            raise ValueError(f"目标附件名为空或重复：{name!r}")
+        target_by_name[name] = asset
+
+    extras = sorted(set(target_by_name) - set(upstream_by_name) - {MANIFEST_NAME})
+    if extras:
+        raise ValueError("目标 Release 存在上游没有的额外附件：" + ", ".join(extras))
+
+    for name, upstream_asset in upstream_by_name.items():
+        target_asset = target_by_name.get(name)
+        if target_asset is None:
+            raise ValueError(f"目标 Release 缺少上游附件：{name}")
+        if int(target_asset.get("size", -1)) != int(upstream_asset.get("size", -2)):
+            raise ValueError(f"目标附件大小与上游不符：{name}")
+        state = target_asset.get("state")
+        if state is not None and state != "uploaded":
+            raise ValueError(f"目标附件尚未上传完成：{name}")
+        upstream_digest = normalized_digest(upstream_asset.get("digest"))
+        if upstream_digest and normalized_digest(target_asset.get("digest")) != upstream_digest:
+            raise ValueError(f"目标附件 SHA-256 与上游不符：{name}")
+    return canonical
+
+
+def gh_api_json(endpoint: str, method: str = "GET", payload: dict | None = None) -> dict:
+    command = [
+        "gh",
+        "api",
+        "--method",
+        method,
+        "-H",
+        "Accept: application/vnd.github+json",
+        "-H",
+        "X-GitHub-Api-Version: 2022-11-28",
+        endpoint,
+    ]
+    input_text = None
+    if method != "GET" or payload is not None:
+        command.extend(["--input", "-"])
+        input_text = json.dumps(payload or {}, ensure_ascii=False)
+    process = subprocess.run(command, input=input_text, text=True, capture_output=True, check=False)
+    if process.returncode:
+        raise RuntimeError((process.stderr or process.stdout).strip())
+    return json.loads(process.stdout)
+
+
+def gh_api_paginated(endpoint: str) -> list[dict]:
+    process = subprocess.run(
+        ["gh", "api", "--paginate", "--slurp", endpoint],
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+    if process.returncode:
+        raise RuntimeError((process.stderr or process.stdout).strip())
+    pages = json.loads(process.stdout)
+    if not isinstance(pages, list):
+        raise RuntimeError(f"分页 API 返回格式异常：{endpoint}")
+    return [item for page in pages for item in page]
+
+
+def command_migrate_release_title(args: argparse.Namespace) -> int:
+    validate_repo_slug(args.repo, "目标仓库")
+    if not args.tag or args.tag.startswith("-") or any(char.isspace() for char in args.tag):
+        raise ValueError("Release tag 不能为空、不能以 - 开头或包含空白")
+
+    target_details = gh_api_json(f"repos/{args.repo}")
+    if args.upstream:
+        upstream_repo = args.upstream
+        validate_repo_slug(upstream_repo, "上游仓库")
+    else:
+        upstream_repo = (target_details.get("parent") or {}).get("full_name")
+        if not upstream_repo:
+            raise ValueError("目标仓库不是带 parent 的 Fork；请显式传入 --upstream owner/repo")
+    if upstream_repo.casefold() == args.repo.casefold():
+        raise ValueError("上游仓库不能指向目标仓库自身")
+
+    encoded_tag = quote(args.tag, safe="")
+    target_release = gh_api_json(f"repos/{args.repo}/releases/tags/{encoded_tag}")
+    upstream_release = gh_api_json(f"repos/{upstream_repo}/releases/tags/{encoded_tag}")
+    target_assets = gh_api_paginated(f"repos/{args.repo}/releases/{target_release['id']}/assets?per_page=100")
+    upstream_assets = gh_api_paginated(
+        f"repos/{upstream_repo}/releases/{upstream_release['id']}/assets?per_page=100"
+    )
+    canonical = validate_legacy_release_migration(
+        target_release,
+        upstream_release,
+        target_assets,
+        upstream_assets,
+        args.repo,
+        upstream_repo,
+        args.tag,
+    )
+
+    print(f"目标：{args.repo} tag={args.tag}")
+    print(f"旧标题：{target_release.get('name')}")
+    print(f"新标题：{canonical}")
+    if not args.apply:
+        print("校验通过；当前为 dry-run，确认后加 --apply 才会修改 Release 标题。")
+        return 0
+
+    updated = gh_api_json(
+        f"repos/{args.repo}/releases/{target_release['id']}",
+        method="PATCH",
+        payload={"name": canonical},
+    )
+    if updated.get("name") != canonical:
+        raise RuntimeError("GitHub 未返回预期的更新后标题")
+    print("已迁移 Release 标题；附件、说明和发布状态均未修改。")
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
     subparsers = parser.add_subparsers(dest="command", required=True)
@@ -128,6 +306,16 @@ def build_parser() -> argparse.ArgumentParser:
     install.add_argument("--stable-only", action="store_true", help="只镜像最新稳定版，跳过 prerelease")
     install.add_argument("--force", action="store_true", help="覆盖已有且内容不同的工作流")
     install.set_defaults(handler=command_install)
+
+    migrate = subparsers.add_parser(
+        "migrate-release-title",
+        help="校验旧自动镜像 Release 后，将其标题迁移为当前标准格式",
+    )
+    migrate.add_argument("--repo", required=True, help="目标 Fork 仓库 owner/repo")
+    migrate.add_argument("--tag", required=True, help="要迁移的 Release tag")
+    migrate.add_argument("--upstream", help="可选：显式指定上游 owner/repo；默认读取 Fork parent")
+    migrate.add_argument("--apply", action="store_true", help="确认执行 PATCH；省略时只做 dry-run")
+    migrate.set_defaults(handler=command_migrate_release_title)
     return parser
 
 

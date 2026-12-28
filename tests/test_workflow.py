@@ -145,6 +145,7 @@ class FakeGitHub:
         self.publish_create_before_failing = False
         self.hide_created_release_reads = 0
         self.hidden_release_reads = 0
+        self.change_upstream_after_download = False
         self.calls: list[tuple[str, ...]] = []
         self.upload_calls = 0
         self.uploads: list[dict[str, object]] = []
@@ -163,11 +164,12 @@ class FakeGitHub:
         self.upstream_assets = [
             {
                 "name": name,
+                "id": 1000 + index,
                 "size": len(data),
                 "digest": "sha256:" + hashlib.sha256(data).hexdigest(),
                 "state": "uploaded",
             }
-            for name, data in self.files.items()
+            for index, (name, data) in enumerate(self.files.items())
         ]
         self.releases: list[dict] = []
         self.target_files: dict[tuple[str, str], bytes] = {}
@@ -201,6 +203,14 @@ class FakeGitHub:
             return self.ok(json.dumps([self.upstream_release]))
         if rest[:2] == ("api", "repos/upstream/demo/releases/101"):
             return self.ok(json.dumps(self.upstream_release))
+        if rest[:2] == ("api", "repos/me/demo/releases/tags/v1.2.3"):
+            if self.hidden_release_reads > 0:
+                self.hidden_release_reads -= 1
+                return self.fail("gh: Not Found (HTTP 404)")
+            release = next((item for item in self.releases if item["tag_name"] == "v1.2.3"), None)
+            if release is None:
+                return self.fail("gh: Not Found (HTTP 404)")
+            return self.ok(json.dumps(release))
 
         if rest[:2] == ("release", "download"):
             boundary = rest.index("--")
@@ -219,6 +229,9 @@ class FakeGitHub:
                 }
             for name, data in files.items():
                 (directory / name).write_bytes(data)
+            if repo == "upstream/demo" and self.change_upstream_after_download:
+                self.change_upstream_after_download = False
+                self.upstream_assets[0]["id"] = 9999
             return self.ok()
 
         if rest[:2] == ("release", "create"):
@@ -284,6 +297,9 @@ class FakeGitHub:
             release_id = int(rest[rest.index("PATCH") + 1].rsplit("/", 1)[1])
             release = next(item for item in self.releases if item["id"] == release_id)
             release["draft"] = not any(value == "draft=false" for value in rest)
+            for value in rest:
+                if value.startswith("prerelease="):
+                    release["prerelease"] = value.endswith("=true")
             return self.ok(json.dumps(release))
 
         raise AssertionError(f"未模拟的命令：{rest}")
@@ -565,6 +581,35 @@ class ReleaseFlowTests(unittest.TestCase):
         code, stdout, stderr = self.invoke(fake)
         self.assertEqual(code, 1)
         self.assertIn("上游附件名不安全", stderr)
+        self.assertFalse(any(call[1:3] == ("release", "download") for call in fake.calls))
+
+    def test_upstream_release_change_during_download_is_rejected(self) -> None:
+        fake = FakeGitHub()
+        fake.change_upstream_after_download = True
+        code, stdout, stderr = self.invoke(fake)
+        self.assertEqual(code, 1)
+        self.assertIn("上游 Release 在下载期间发生变化", stderr)
+        self.assertEqual(fake.releases, [])
+        self.assertEqual(fake.upload_calls, 0)
+
+    def test_published_mirror_syncs_prerelease_channel_metadata(self) -> None:
+        fake = FakeGitHub()
+        code, stdout, stderr = self.invoke(fake)
+        self.assertEqual(code, 0, stderr)
+        self.assertFalse(fake.releases[0]["prerelease"])
+
+        fake.upstream_release["prerelease"] = True
+        code, stdout, stderr = self.invoke(fake)
+        self.assertEqual(code, 0, stderr)
+        self.assertTrue(fake.releases[0]["prerelease"])
+        self.assertIn("updated published mirror release metadata", stdout)
+
+    def test_disk_capacity_preflight_stops_before_download(self) -> None:
+        fake = FakeGitHub()
+        with mock.patch.object(self.module.shutil, "disk_usage", return_value=types.SimpleNamespace(free=0)):
+            code, stdout, stderr = self.invoke(fake)
+        self.assertEqual(code, 1)
+        self.assertIn("runner 可用磁盘不足", stderr)
         self.assertFalse(any(call[1:3] == ("release", "download") for call in fake.calls))
 
 

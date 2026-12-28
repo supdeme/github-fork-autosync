@@ -1,4 +1,4 @@
-# GitHub Fork 自动同步器 v2.1.4
+# GitHub Fork 自动同步器 v2.2.0
 
 把别人的 GitHub 仓库复制到自己账号下，每天跟随上游默认分支，并把上游最新一个已发布 Release 的附件原样备份到自己仓库。
 
@@ -75,6 +75,14 @@ DEFAULT_BRANCH: <DEFAULT_BRANCH>  # 一般是 main，也可能是 master
 INCLUDE_PRERELEASES: "true"     # false 时只选最新稳定版，跳过 prerelease
 ```
 
+还要把文件头部的原库地址占位符替换为真实地址：
+
+```yaml
+# Upstream-URL: https://github.com/原作者/原仓库
+```
+
+使用 `fork_autosync.py render/install` 时该行会自动生成，无需手工修改。
+
 不要填自己的用户名作为 `UPSTREAM`，否则会同步自己。文件名必须是 `.yml` 或 `.yaml`；GitHub Actions 只识别默认分支上的工作流配置。
 
 提交文件后，仓库顶部应出现 **Actions**，左侧能看到 **Sync fork with upstream**。
@@ -94,9 +102,13 @@ permissions:
 - 目标分支是否有分支保护或规则集禁止 `github-actions[bot]` 直接推送；
 - 是否出现了 `Refusing to allow a GitHub App to create or update workflow`，这通常说明 workflow 文件发生了改动，而不是普通代码权限不足。
 
+通过本机 `gh` 或 HTTPS 写入 `.github/workflows/` 时，OAuth Token 除 `repo` 外还需要 `workflow` scope。预检可运行 `gh auth status`；缺少时执行 `gh auth refresh -h github.com -s workflow`。使用 GitHub App 或 PAT 时，也要确认具备 Contents 和 Workflows 写权限。
+
 `GITHUB_TOKEN` 是临时令牌，不需要把个人 PAT 或密码写进仓库。
 
 Fork 会保留它创建时已有的上游 workflows。同步只修改非 workflow 源码，旧 CI、发布、签名或公证流程可能继续被事件触发，也可能因为 Fork 缺少密钥而失败。建议在第一次运行前打开 Fork 的 **Actions**，禁用自己不打算使用的上游工作流，只保留 **Sync fork with upstream**。这一步是降低失败邮件和供应链风险，不是代码同步能否成功的前提。
+
+GitHub 还会在部分公共 Fork 上自动禁用整个 Actions，并在页面显示 “Workflows on this fork have been disabled”。此时 REST `actions/permissions` 仍可能返回 `enabled: true`，workflow 也显示 `active`，但 `workflow_dispatch` 会返回 HTTP 422 `Actions has been disabled for this repository`。先禁用无关的继承工作流，再由仓库所有者打开 Fork 的 Actions 页面，点击 “I understand my workflows, go ahead and re-enable them”。这个 Fork 级开关无法通过当前权限 API 清除。
 
 ## 第四步：手动运行并看真实日志
 
@@ -125,15 +137,30 @@ Fork 会保留它创建时已有的上游 workflows。同步只修改非 workflo
 - 新镜像和失败遗留的草稿可以使用 `--clobber` 安全重试，因为草稿尚未对外发布。
 - 已发布镜像只增补缺失的上游附件，上传时不带 `--clobber`；每次失败后重新读取远端，只重试仍缺失的附件，不会重复提交已经成功的文件。
 - `fork-autosync-manifest.json` 是工具生成的来源清单，和上游二进制分开处理。上游只修改标题、发布说明或预发布标记时，只刷新这份清单；清单的上传可以使用 `--clobber`，但绝不会借此覆盖任何上游附件。
+- 已发布镜像在附件最终校验通过后会同步上游的 `prerelease` / `make_latest` 状态；manifest 与实际 Release 标记不再出现不一致。
 - 已发布镜像中的上游附件若大小、状态或 SHA-256 不一致，任务报错并交由人工处理，不删除或覆盖健康附件。
 - 镜像目录中存在上游没有的额外附件：任务报错，不擅自删除你的文件。
 - 上传后远端没有返回可核对的 digest：任务不放行草稿发布；已发布镜像允许旧附件缺少 API digest，并在最终验收时回读全部附件计算 SHA-256。
 - 网络操作只对幂等步骤做有限次重试；创建草稿命令报错后会按 tag 回查，若服务端其实已经创建则继续核对附件。
-- GitHub 创建草稿后列表 API 可能短暂看不到新 Release：工作流会以逐步拉长的间隔按 tag 重查，最多 6 次，不把最终一致性的延迟误判为创建失败。
+- GitHub 创建草稿后可能短暂查不到新 Release：工作流会以 2、4、8 秒递增间隔按 tag 查询单个 Release，最多 6 次，不再反复分页读取全部历史 Release。
+- 下载前后会重新读取上游 Release 与附件快照；标签、Release ID、附件 ID、大小、状态或 digest 发生变化时任务失败重跑，避免把两次不同快照拼在一起。
+- 下载前检查附件总大小与 runner 可用空间，并额外预留 256 MiB；磁盘不足时在产生大额下载前失败。
 - 上游标签以 `-` 开头或包含控制字符时任务直接失败，所有 `gh` 位置参数都放在 `--` 之后，避免被解析成命令行选项。
 - 默认只镜像运行当天最新的一个已发布 Release，包括预发布版；若上游一天内连续发布多个版本，中间版本不会自动补录。设置 `INCLUDE_PRERELEASES: "false"` 后，只选择未标记 prerelease 的最新稳定版。
 
 要核对镜像，可打开 Fork 的 Releases，确认标题带“自动镜像备份”，下载 `fork-autosync-manifest.json`，将其中每个附件的 `size` 和 `sha256` 与实际文件比对。上游附件名称与内容不变；清单是额外增加的元数据文件。
+
+## 旧镜像标题迁移
+
+旧版或定制版工作流可能使用 `repo tag (mirror)`、上游标题加“（镜像备份）”等历史标题。运行时不会放宽归属校验，而是提供显式迁移命令：
+
+```powershell
+python scripts/fork_autosync.py migrate-release-title `
+  --repo supdeme/example `
+  --tag v1.2.3
+```
+
+命令默认只做 dry-run。它会读取目标 Fork 的 `parent` 作为上游，验证旧标题属于已知镜像格式、Release 说明包含原库地址和镜像来源、上游附件全部存在且名称、大小、可用 digest 一致，并拒绝额外附件、草稿和人工 Release。确认输出无误后加 `--apply` 才会 PATCH 标题；附件、说明和发布状态都不会修改。非 Fork 或 `parent` 丢失时可显式传入 `--upstream owner/repo`。
 
 ## 长期限制
 
@@ -144,7 +171,7 @@ Fork 会保留它创建时已有的上游 workflows。同步只修改非 workflo
 - **公共仓库长期无活动后定时任务可能暂停。** GitHub 对连续 60 天无提交活动的公开仓库可能停用定时 workflow；上游恢复更新时，到 Actions 手动运行一次即可。
 - **Fork 不能直接改成私有。** 需要私有副本时可在导入后转私有，或离开 Fork 网络后继续用脚本同步。
 - **Release 重传不等于官方签名。** 仓库会标明自动镜像；涉及法律再分发限制、独立署名或供应链证明的二进制，应额外核对上游许可证与签名策略。
-- **不会接管同 tag 的人工 Release。** 若目标仓库已有同名人工草稿或发布，请先改名或清理；旧版自动镜像可凭标题标记继续升级。
+- **不会接管同 tag 的人工 Release。** 若目标仓库已有同名人工草稿或发布，请先改名或清理；格式不符的旧自动镜像先用 `migrate-release-title` 校验迁移。
 
 ## 常见问题
 
@@ -180,6 +207,8 @@ Fork 会保留它创建时已有的上游 workflows。同步只修改非 workflo
 - 上游标签参数注入、自指配置和固定到 commit SHA 的 `actions/checkout` 均有结构或行为测试。
 - 默认包含 prerelease 与 `--stable-only` 稳定版选择模式均有行为测试。
 - 草稿创建后列表短暂不可见的最终一致性场景有模拟测试，确认等待后继续上传并发布。
+- 下载期间上游附件 ID 变化会拒绝运行、磁盘不足会在下载前失败、已发布 Release 的 prerelease 状态会同步。
+- 旧标题迁移覆盖已知历史格式、原库来源说明、附件缺失/大小/digest 不一致、额外附件、草稿和人工标题拒绝。
 
 执行：
 

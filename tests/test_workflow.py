@@ -143,6 +143,8 @@ class FakeGitHub:
         self.fail_upload = fail_upload
         self.fail_create_after_creating = False
         self.publish_create_before_failing = False
+        self.hide_created_release_reads = 0
+        self.hidden_release_reads = 0
         self.calls: list[tuple[str, ...]] = []
         self.upload_calls = 0
         self.uploads: list[dict[str, object]] = []
@@ -189,6 +191,9 @@ class FakeGitHub:
             if endpoint == "repos/upstream/demo/releases?per_page=100":
                 return self.ok(json.dumps([self.upstream_releases]))
             if endpoint == "repos/me/demo/releases?per_page=100":
+                if self.hidden_release_reads > 0:
+                    self.hidden_release_reads -= 1
+                    return self.ok(json.dumps([[]]))
                 return self.ok(json.dumps([self.releases]))
             if endpoint == "repos/upstream/demo/releases/101/assets?per_page=100":
                 return self.ok(json.dumps([self.upstream_assets]))
@@ -230,6 +235,7 @@ class FakeGitHub:
                 "assets": [],
             }
             self.releases.append(release)
+            self.hidden_release_reads = self.hide_created_release_reads
             if self.fail_create_after_creating:
                 if self.publish_create_before_failing:
                     release["draft"] = False
@@ -393,6 +399,16 @@ class ReleaseFlowTests(unittest.TestCase):
         self.assertEqual(len(fake.releases), 1)
         self.assertFalse(fake.releases[0]["draft"])
         self.assertIn("但目标 Release 已存在", stdout)
+        self.assertIn("mirror verified", stdout)
+
+    def test_draft_creation_waits_for_eventual_list_visibility(self) -> None:
+        fake = FakeGitHub()
+        fake.hide_created_release_reads = 2
+        code, stdout, stderr = self.invoke(fake)
+        self.assertEqual(code, 0, stderr)
+        self.assertEqual(len(fake.releases), 1)
+        self.assertFalse(fake.releases[0]["draft"])
+        self.assertIn("目标 Release 暂未出现在列表中", stdout)
         self.assertIn("mirror verified", stdout)
 
     def test_legacy_published_mirror_only_adds_missing_manifest(self) -> None:

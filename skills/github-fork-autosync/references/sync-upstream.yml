@@ -183,6 +183,20 @@ jobs:
               return matches[0] if matches else None
 
 
+          def wait_for_release(tag, attempts=6):
+              """创建草稿后等待列表 API 追上写入，避免把短暂不可见误判为创建失败。"""
+              delay = 2
+              for attempt in range(1, attempts + 1):
+                  release = find_release(TARGET, tag)
+                  if release is not None:
+                      return release
+                  if attempt < attempts:
+                      print(f"目标 Release 暂未出现在列表中，{delay} 秒后重查（{attempt}/{attempts}）")
+                      time.sleep(delay)
+                      delay = min(delay * 2, 8)
+              return None
+
+
           def expected_map(expected):
               return {item["name"]: item for item in expected}
 
@@ -520,7 +534,7 @@ jobs:
                       try:
                           create_draft(upstream_repo, tag, upstream_release, notes)
                       except CommandError as create_error:
-                          existing = find_release(TARGET, tag)
+                          existing = wait_for_release(tag)
                           if existing is None:
                               raise create_error
                           if not existing.get("draft"):
@@ -530,7 +544,7 @@ jobs:
                               ) from create_error
                           print("创建草稿返回错误，但目标 Release 已存在；继续核对附件")
                       else:
-                          existing = find_release(TARGET, tag)
+                          existing = wait_for_release(tag)
                           if existing is None:
                               raise CommandError(f"创建草稿后未找到目标 Release：{tag}")
                           if not existing.get("draft"):

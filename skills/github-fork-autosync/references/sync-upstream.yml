@@ -162,9 +162,11 @@ jobs:
                   raise CommandError(f"拒绝不安全的 Release 标签：{tag!r}")
 
 
-          def release_owned_by_mirror(release):
+          def release_owned_by_mirror(release, upstream_repo, tag):
               title = release.get("name") or ""
-              return any(title.endswith(suffix) for suffix in MIRROR_TITLE_SUFFIXES)
+              return title in {
+                  f"{upstream_repo} {tag}{suffix}" for suffix in MIRROR_TITLE_SUFFIXES
+              }
 
 
           def find_release(repository, tag):
@@ -287,6 +289,54 @@ jobs:
               gh(*args, attempts=1)
 
 
+          def upload_missing_additive(tag, paths, expected, attempts=3):
+              """已发布镜像的无覆盖上传；每次失败后回读远端，只重试仍然缺失的文件。"""
+              pending = list(paths)
+              last_error = None
+              for attempt in range(1, attempts + 1):
+                  if not pending:
+                      return
+                  try:
+                      gh(
+                          "release",
+                          "upload",
+                          "--repo",
+                          TARGET,
+                          "--",
+                          tag,
+                          *map(str, pending),
+                          attempts=1,
+                      )
+                      return
+                  except CommandError as error:
+                      last_error = error
+                      refreshed = find_release(TARGET, tag)
+                      if refreshed is None:
+                          raise CommandError(f"增量上传失败后未找到目标 Release：{tag}") from error
+                      status = inspect_metadata(refreshed, expected, require_digest=False)
+                      if status["extras"]:
+                          raise CommandError(
+                              "增量上传后发现非镜像附件，停止重试：" + ", ".join(map(str, status["extras"]))
+                          ) from error
+                      blocked = [path.name for path in paths if path.name in status["mismatched"]]
+                      if blocked:
+                          raise CommandError(
+                              "增量上传后发现同名附件状态不一致，拒绝覆盖：" + ", ".join(blocked)
+                          ) from error
+                      pending = [path for path in paths if path.name in status["missing"]]
+                      if not pending:
+                          return
+                      if attempt < attempts:
+                          delay = 2 ** attempt
+                          print(
+                              f"增量上传未完成，{delay} 秒后只重试仍缺失的 {len(pending)} 个附件"
+                              f"（{attempt}/{attempts}）"
+                          )
+                          time.sleep(delay)
+              names = ", ".join(path.name for path in pending)
+              raise CommandError(f"增量上传重试后仍缺少附件：{names}；最后错误：{last_error}")
+
+
           def main():
               with tempfile.TemporaryDirectory(prefix="fork-autosync-") as temp:
                   work = Path(temp)
@@ -302,6 +352,22 @@ jobs:
                   upstream_assets = paginated(
                       f"repos/{UPSTREAM}/releases/{upstream_release['id']}/assets?per_page=100"
                   )
+                  upstream_names = set()
+                  for asset in upstream_assets:
+                      name = asset.get("name")
+                      if (
+                          not isinstance(name, str)
+                          or not name
+                          or name in (".", "..")
+                          or "/" in name
+                          or "\x00" in name
+                      ):
+                          raise CommandError(f"上游附件名不安全：{name!r}")
+                      if name in upstream_names:
+                          raise CommandError(f"上游附件名重复：{name}")
+                      if name == MANIFEST_NAME:
+                          raise CommandError(f"上游附件名与镜像清单冲突：{MANIFEST_NAME}")
+                      upstream_names.add(name)
                   print(f"upstream latest published release: {tag} ({len(upstream_assets)} assets)")
 
                   # 2. 下载上游附件并计算 SHA-256。若上游提供了 digest，必须与本地计算结果一致。
@@ -321,20 +387,15 @@ jobs:
                           "--",
                           tag,
                       )
+                  downloaded_names = {path.name for path in stage.iterdir() if path.is_file()}
+                  if downloaded_names != upstream_names or any(not path.is_file() for path in stage.iterdir()):
+                      raise CommandError(
+                          f"上游下载结果与 API 附件列表不一致：期望 {sorted(upstream_names)}，实际 {sorted(downloaded_names)}"
+                      )
 
                   verified_assets = []
                   for asset in sorted(upstream_assets, key=lambda item: item["name"]):
                       name = asset["name"]
-                      if (
-                          not isinstance(name, str)
-                          or not name
-                          or name in (".", "..")
-                          or "/" in name
-                          or "\x00" in name
-                      ):
-                          raise CommandError(f"上游附件名不安全：{name!r}")
-                      if name == MANIFEST_NAME:
-                          raise CommandError(f"上游附件名与镜像清单冲突：{MANIFEST_NAME}")
                       path = stage / name
                       if not path.is_file():
                           raise CommandError(f"上游下载后缺少附件：{name}")
@@ -379,13 +440,17 @@ jobs:
 
                   # 4. 先确认同名 Release 确实由本镜像器创建；已发布镜像只允许无损增量补齐。
                   stage_removed = False
-                  published_missing_paths = []
+                  published_mode = False
+                  published_upstream_missing_paths = []
+                  published_manifest_needs_upload = False
+                  upstream_repo = UPSTREAM.split("/", 1)[1]
                   existing = find_release(TARGET, tag)
-                  if existing is not None and not release_owned_by_mirror(existing):
+                  if existing is not None and not release_owned_by_mirror(existing, upstream_repo, tag):
                       raise CommandError(
                           f"目标仓库已存在同 tag 的 Release，但缺少自动镜像标题标记；拒绝接管：{tag}"
                       )
                   if existing and not existing.get("draft"):
+                      published_mode = True
                       status = inspect_metadata(existing, expected, require_digest=False)
                       problems = status["problems"]
                       if not problems and status["unknown_digests"]:
@@ -404,23 +469,32 @@ jobs:
                           print(f"already mirrored and verified: {tag}")
                           return
                       print("现有已发布镜像需要检查：" + "；".join(problems))
-                      if status["extras"] or status["mismatched"]:
+                      asset_mismatches = [name for name in status["mismatched"] if name != MANIFEST_NAME]
+                      if status["extras"] or asset_mismatches:
                           raise CommandError(
                               "已发布镜像与上游不一致，拒绝使用 --clobber 自动覆盖；请人工处理："
                               + "；".join(problems)
                           )
                       paths_by_name = {item["name"]: stage / item["name"] for item in verified_assets}
                       paths_by_name[MANIFEST_NAME] = manifest_path
-                      published_missing_paths = [paths_by_name[name] for name in status["missing"]]
-                      if not published_missing_paths:
-                          raise CommandError("已发布镜像存在无法自动修复的问题：" + "；".join(problems))
-                      print(
-                          f"已发布镜像缺少 {len(published_missing_paths)} 个附件，仅增量补齐，不使用 --clobber"
+                      published_upstream_missing_paths = [
+                          paths_by_name[name] for name in status["missing"] if name != MANIFEST_NAME
+                      ]
+                      published_manifest_needs_upload = (
+                          MANIFEST_NAME in status["missing"] or MANIFEST_NAME in status["mismatched"]
                       )
+                      if not published_upstream_missing_paths and not published_manifest_needs_upload:
+                          raise CommandError("已发布镜像存在无法自动修复的问题：" + "；".join(problems))
+                      if published_upstream_missing_paths:
+                          print(
+                              f"已发布镜像缺少 {len(published_upstream_missing_paths)} 个上游附件，"
+                              "仅增量补齐，不使用 --clobber"
+                          )
+                      if published_manifest_needs_upload:
+                          print("已发布镜像的来源清单缺失或过期，只刷新生成清单，不改动上游附件")
 
                   # 5. 新镜像先建草稿；创建命令报错时按 tag 回查，兼容服务端已创建但响应超时。
                   if existing is None:
-                      upstream_repo = UPSTREAM.split("/", 1)[1]
                       notes = (
                           f"自动镜像自 https://github.com/{UPSTREAM} 的 `{tag}` 发布。\n\n"
                           "上游附件的文件名和内容保持不变；完整 SHA-256 与来源信息见 "
@@ -432,13 +506,22 @@ jobs:
                           existing = find_release(TARGET, tag)
                           if existing is None:
                               raise create_error
+                          if not existing.get("draft"):
+                              raise CommandError(
+                                  "创建草稿返回错误后，目标 Release 已被发布或状态发生变化；请重新运行，"
+                                  "让已发布镜像走无损校验路径"
+                              ) from create_error
                           print("创建草稿返回错误，但目标 Release 已存在；继续核对附件")
                       else:
                           existing = find_release(TARGET, tag)
                           if existing is None:
                               raise CommandError(f"创建草稿后未找到目标 Release：{tag}")
+                          if not existing.get("draft"):
+                              raise CommandError(
+                                  "创建草稿后目标 Release 已不再是草稿；请重新运行，让已发布镜像走无损校验路径"
+                              )
                           print(f"created draft mirror release: {tag}")
-                      if not release_owned_by_mirror(existing):
+                      if not release_owned_by_mirror(existing, upstream_repo, tag):
                           raise CommandError(f"目标仓库同 tag 的 Release 缺少自动镜像标题标记：{tag}")
 
                   if existing.get("draft"):
@@ -448,13 +531,27 @@ jobs:
                               "目标草稿存在非镜像附件，拒绝覆盖：" + ", ".join(map(str, draft_status["extras"]))
                           )
 
-                  # 6. 草稿用 --clobber 安全重试；已发布镜像只上传缺失项，绝不删除已有附件。
-                  if published_missing_paths:
-                      upload_batches = [
-                          published_missing_paths[start : start + BATCH_SIZE]
-                          for start in range(0, len(published_missing_paths), BATCH_SIZE)
-                      ]
-                      use_clobber = False
+                  # 6. 草稿用 --clobber 安全重试；已发布镜像只补缺失的上游附件，生成清单单独刷新。
+                  if published_mode:
+                      for start in range(0, len(published_upstream_missing_paths), BATCH_SIZE):
+                          batch = published_upstream_missing_paths[start : start + BATCH_SIZE]
+                          upload_missing_additive(tag, batch, expected)
+                      if published_upstream_missing_paths:
+                          print(
+                              f"uploaded {len(published_upstream_missing_paths)} missing upstream files without clobber"
+                          )
+                      if published_manifest_needs_upload:
+                          gh(
+                              "release",
+                              "upload",
+                              "--repo",
+                              TARGET,
+                              "--clobber",
+                              "--",
+                              tag,
+                              str(manifest_path),
+                          )
+                          print("refreshed generated mirror manifest")
                   else:
                       upload_paths = [stage / item["name"] for item in verified_assets]
                       upload_paths.append(manifest_path)
@@ -462,18 +559,17 @@ jobs:
                           upload_paths[start : start + BATCH_SIZE]
                           for start in range(0, len(upload_paths), BATCH_SIZE)
                       ]
-                      use_clobber = True
-
-                  for batch in upload_batches:
-                      upload_args = ["release", "upload", "--repo", TARGET]
-                      if use_clobber:
-                          upload_args.append("--clobber")
-                      upload_args.extend(["--", tag, *map(str, batch)])
-                      gh(*upload_args)
-
-                  if published_missing_paths:
-                      print(f"uploaded {len(published_missing_paths)} missing files without clobber")
-                  else:
+                      for batch in upload_batches:
+                          gh(
+                              "release",
+                              "upload",
+                              "--repo",
+                              TARGET,
+                              "--clobber",
+                              "--",
+                              tag,
+                              *map(str, batch),
+                          )
                       print(f"uploaded {len(upload_paths)} files to mirror release")
                   if not stage_removed:
                       shutil.rmtree(stage)
@@ -481,13 +577,15 @@ jobs:
 
                   # 7. 上传后必须通过远端元数据核对，才允许草稿转为公开发布。
                   existing = find_release(TARGET, tag)
-                  status = inspect_metadata(existing, expected, require_digest=True)
+                  is_draft = bool(existing.get("draft"))
+                  status = inspect_metadata(existing, expected, require_digest=is_draft)
                   if status["problems"]:
+                      suffix = "，草稿已保留等待重试" if is_draft else ""
                       raise CommandError(
-                          "上传后校验失败，保留草稿等待重试：" + "；".join(status["problems"])
+                          "上传后校验失败" + suffix + "：" + "；".join(status["problems"])
                       )
 
-                  if existing.get("draft"):
+                  if is_draft:
                       is_prerelease = bool(upstream_release.get("prerelease"))
                       gh(
                           "api",

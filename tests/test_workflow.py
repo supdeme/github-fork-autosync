@@ -140,6 +140,7 @@ class FakeGitHub:
     def __init__(self, fail_upload: bool = False) -> None:
         self.fail_upload = fail_upload
         self.fail_create_after_creating = False
+        self.publish_create_before_failing = False
         self.calls: list[tuple[str, ...]] = []
         self.upload_calls = 0
         self.uploads: list[dict[str, object]] = []
@@ -227,6 +228,8 @@ class FakeGitHub:
             }
             self.releases.append(release)
             if self.fail_create_after_creating:
+                if self.publish_create_before_failing:
+                    release["draft"] = False
                 return self.fail("simulated timeout after create")
             return self.ok()
 
@@ -372,7 +375,7 @@ class ReleaseFlowTests(unittest.TestCase):
         self.assertIn("但目标 Release 已存在", stdout)
         self.assertIn("mirror verified", stdout)
 
-    def test_legacy_published_mirror_only_adds_missing_files_without_clobber(self) -> None:
+    def test_legacy_published_mirror_only_adds_missing_manifest(self) -> None:
         fake = FakeGitHub()
         existing_assets = [
             {
@@ -400,7 +403,7 @@ class ReleaseFlowTests(unittest.TestCase):
         code, stdout, stderr = self.invoke(fake)
         self.assertEqual(code, 0, stderr)
         self.assertEqual(len(fake.uploads), 1)
-        self.assertFalse(fake.uploads[0]["clobber"])
+        self.assertTrue(fake.uploads[0]["clobber"])
         self.assertEqual(fake.uploads[0]["names"], ["fork-autosync-manifest.json"])
         self.assertFalse(fake.releases[0]["draft"])
         for name, data in fake.files.items():
@@ -421,6 +424,112 @@ class ReleaseFlowTests(unittest.TestCase):
         self.assertIn("拒绝使用 --clobber 自动覆盖", stderr)
         self.assertEqual(fake.upload_calls, before)
         self.assertEqual(fake.target_files[("v1.2.3", "checksums.txt")], b"checksums")
+
+    def test_published_manifest_refreshes_when_only_upstream_notes_change(self) -> None:
+        fake = FakeGitHub()
+        code, stdout, stderr = self.invoke(fake)
+        self.assertEqual(code, 0, stderr)
+        before_uploads = len(fake.uploads)
+        fake.upstream_release["body"] = "维护者只修改了发布说明"
+
+        code, stdout, stderr = self.invoke(fake)
+        self.assertEqual(code, 0, stderr)
+        self.assertEqual(len(fake.uploads), before_uploads + 1)
+        self.assertEqual(fake.uploads[-1]["names"], ["fork-autosync-manifest.json"])
+        self.assertTrue(fake.uploads[-1]["clobber"])
+        self.assertIn("refreshed generated mirror manifest", stdout)
+
+    def test_published_repair_accepts_preserved_assets_without_api_digest(self) -> None:
+        fake = FakeGitHub()
+        existing_assets = [
+            {"name": name, "size": len(data), "state": "uploaded"}
+            for name, data in fake.files.items()
+        ]
+        fake.releases.append(
+            {
+                "id": 779,
+                "tag_name": "v1.2.3",
+                "name": "demo v1.2.3（镜像备份）",
+                "body": "旧版自动镜像",
+                "draft": False,
+                "prerelease": False,
+                "assets": existing_assets,
+            }
+        )
+        for name, data in fake.files.items():
+            fake.target_files[("v1.2.3", name)] = data
+
+        code, stdout, stderr = self.invoke(fake)
+        self.assertEqual(code, 0, stderr)
+        self.assertIn("mirror verified", stdout)
+
+    def test_additive_upload_retries_only_assets_still_missing_after_partial_success(self) -> None:
+        class PartialUploadGitHub(FakeGitHub):
+            def __init__(self) -> None:
+                super().__init__()
+                self.partial_done = False
+
+            def run(self, command, **kwargs):
+                rest = tuple(command[1:])
+                if rest[:2] == ("release", "upload") and "--clobber" not in rest and not self.partial_done:
+                    self.partial_done = True
+                    boundary = rest.index("--")
+                    options, positionals = rest[:boundary], rest[boundary + 1 :]
+                    first_only = ("gh", *options, "--", positionals[0], positionals[1])
+                    super().run(first_only)
+                    return self.fail("simulated partial batch failure")
+                return super().run(command, **kwargs)
+
+        fake = PartialUploadGitHub()
+        fake.files = {"a.bin": b"A", "b.bin": b"B"}
+        fake.upstream_assets = [
+            {
+                "name": name,
+                "size": len(data),
+                "digest": "sha256:" + hashlib.sha256(data).hexdigest(),
+                "state": "uploaded",
+            }
+            for name, data in fake.files.items()
+        ]
+        fake.releases.append(
+            {
+                "id": 780,
+                "tag_name": "v1.2.3",
+                "name": "demo v1.2.3（镜像备份）",
+                "body": "旧版空镜像",
+                "draft": False,
+                "prerelease": False,
+                "assets": [],
+            }
+        )
+
+        code, stdout, stderr = self.invoke(fake)
+        self.assertEqual(code, 0, stderr)
+        self.assertEqual(fake.uploads[0]["names"], ["a.bin"])
+        self.assertEqual(fake.uploads[1]["names"], ["b.bin"])
+        self.assertEqual(fake.uploads[2]["names"], ["fork-autosync-manifest.json"])
+        self.assertEqual({asset["name"] for asset in fake.releases[0]["assets"]}, {"a.bin", "b.bin", "fork-autosync-manifest.json"})
+        self.assertIn("只重试仍缺失的 1 个附件", stdout)
+
+    def test_recovered_release_published_before_lookup_is_not_clobbered(self) -> None:
+        fake = FakeGitHub()
+        fake.fail_create_after_creating = True
+        fake.publish_create_before_failing = True
+        code, stdout, stderr = self.invoke(fake)
+        self.assertEqual(code, 1)
+        self.assertIn("已被发布或状态发生变化", stderr)
+        self.assertEqual(fake.upload_calls, 0)
+        self.assertFalse(fake.releases[0]["draft"])
+
+    def test_unsafe_asset_name_is_rejected_before_download(self) -> None:
+        fake = FakeGitHub()
+        fake.upstream_assets.append(
+            {"name": "../escape.bin", "size": 1, "digest": "sha256:" + "0" * 64, "state": "uploaded"}
+        )
+        code, stdout, stderr = self.invoke(fake)
+        self.assertEqual(code, 1)
+        self.assertIn("上游附件名不安全", stderr)
+        self.assertFalse(any(call[1:3] == ("release", "download") for call in fake.calls))
 
 
 if __name__ == "__main__":

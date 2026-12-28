@@ -203,14 +203,11 @@ class FakeGitHub:
             return self.ok(json.dumps([self.upstream_release]))
         if rest[:2] == ("api", "repos/upstream/demo/releases/101"):
             return self.ok(json.dumps(self.upstream_release))
-        if rest[:2] == ("api", "repos/me/demo/releases/tags/v1.2.3"):
+        if rest[:2] == ("api", "repos/me/demo/releases?per_page=100"):
             if self.hidden_release_reads > 0:
                 self.hidden_release_reads -= 1
-                return self.fail("gh: Not Found (HTTP 404)")
-            release = next((item for item in self.releases if item["tag_name"] == "v1.2.3"), None)
-            if release is None:
-                return self.fail("gh: Not Found (HTTP 404)")
-            return self.ok(json.dumps(release))
+                return self.ok("[]")
+            return self.ok(json.dumps(self.releases))
 
         if rest[:2] == ("release", "download"):
             boundary = rest.index("--")

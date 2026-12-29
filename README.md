@@ -1,4 +1,4 @@
-# GitHub Fork 自动同步器 v2.3.0
+# GitHub Fork 自动同步器 v2.4.0
 
 把别人的 GitHub 仓库复制到自己账号下，每天跟随上游默认分支，并把上游最新一个已发布 Release 的附件原样备份到自己仓库。
 
@@ -9,7 +9,7 @@
 - 同步你指定的一个分支，通常是 `main`，让文件树与上游该分支一致。
 - 保留 Fork 自己的 `.github/workflows/`，避免被 `GITHUB_TOKEN` 的 workflow 修改限制卡住。
 - 镜像上游最新一个已发布 Release 的全部附件；没有 Release 就跳过。
-- 为镜像 Release 额外保存 `fork-autosync-manifest.json`，记录上游仓库、Release ID、标签、发布时间、原始说明、附件大小和 SHA-256。
+- 为镜像 Release 额外保存 `fork-autosync-manifest.json`，记录生成器版本、上游仓库、Release ID、标签、发布时间、原始说明、附件大小和 SHA-256。
 
 它**不会**自动备份所有旧 Release、所有分支、完整上游提交历史、Git LFS 对象、子模块、Wiki、Issues、Packages 或 Actions artifacts。Fork 中创建的同名标签指向 Fork 自己的同步提交，不等同于上游标签指向的 commit。
 
@@ -86,10 +86,11 @@ MAX_RELEASE_BYTES: 0            # 0 不限制；否则超过附件总量上限�
 
 使用 `fork_autosync.py render/install` 时该行会自动生成，无需手工修改。
 
-同时把版本占位符替换为当前 skill 版本：
+同时把两处 `__VERSION__` 替换为当前 skill 版本（文件头与 `AUTOSYNC_VERSION`）：
 
 ```yaml
-# github-fork-autosync-version: 2.3.0
+# github-fork-autosync-version: 2.4.0
+AUTOSYNC_VERSION: "2.4.0"
 ```
 
 不要填自己的用户名作为 `UPSTREAM`，否则会同步自己。文件名必须是 `.yml` 或 `.yaml`；GitHub Actions 只识别默认分支上的工作流配置。
@@ -147,7 +148,7 @@ GitHub 还会在部分公共 Fork 上自动禁用整个 Actions，并在页面�
 - 已发布镜像只增补缺失的上游附件，上传时不带 `--clobber`；每次失败后重新读取远端，只重试仍缺失的附件，不会重复提交已经成功的文件。
 - `fork-autosync-manifest.json` 是工具生成的来源清单，和上游二进制分开处理。上游只修改标题、发布说明或预发布标记时，只刷新这份清单；清单的上传可以使用 `--clobber`，但绝不会借此覆盖任何上游附件。
 - 已发布镜像在附件最终校验通过后会同步上游的 `prerelease` / `make_latest` 状态；manifest 与实际 Release 标记不再出现不一致。
-- 已发布镜像中的上游附件若大小、状态或 SHA-256 不一致，任务报错并交由人工处理，不删除或覆盖健康附件。
+- 已发布镜像中的上游附件若大小、状态或 SHA-256 不一致，默认拒绝覆盖。确认上游确实替换了同 tag 附件后，可手动派发并输入 `confirm_replace_published_assets=REPLACE_PUBLISHED_ASSETS`；只有显式确认时才用 `--clobber` 替换变化/缺失的预期上游附件，额外附件仍拒绝处理。
 - 镜像目录中存在上游没有的额外附件：任务报错，不擅自删除你的文件。
 - 上传后远端没有返回可核对的 digest：任务不放行草稿发布；已发布镜像允许旧附件缺少 API digest，并在最终验收时回读全部附件计算 SHA-256。
 - 网络操作只对幂等步骤做有限次重试；创建草稿命令报错后会按 tag 回查，若服务端其实已经创建则继续核对附件。
@@ -189,7 +190,17 @@ python scripts/fork_autosync.py --version
 python scripts/fork_autosync.py check-updates --owner supdeme
 ```
 
-`check-updates` 会枚举该账号的 Fork，读取默认分支中的同步工作流，报告 `current`、`outdated`、`newer_than_cli` 或 `missing_or_legacy`；有旧版或缺失时退出码为 1，适合放进升级巡检脚本。支持 `--json`。升级时用新版脚本重新 `render`，检查 diff 后提交即可。
+`check-updates` 会枚举该账号的 Fork，读取默认分支中的同步工作流，报告 `current`、`outdated`、`newer_than_cli`、`missing`、`legacy`、`config_drift` 或 `query_error`；非 current/newer 时退出码为 1。`--only-with-workflow` 忽略未配置同步的 Fork，`--ignore a,b` 可排除仓库，`--verify-config` 会额外比较 parent、Upstream-URL、分支及配置格式，支持 `--json`。
+
+只读统计已镜像版本的累计占用：
+
+```powershell
+python scripts/fork_autosync.py inventory --repo supdeme/example
+```
+
+输出每个自动镜像的附件数量、总字节数、manifest 是否存在及累计空间；`--json` 可供脚本消费。该命令不会删除任何 Release。
+
+手动真实 API 冒烟测试清单见 [docs/live-smoke.md](docs/live-smoke.md)。这些破坏性场景只允许在专用测试仓库执行，不加入自动触发工作流。
 
 ## 长期限制
 
@@ -240,6 +251,7 @@ python scripts/fork_autosync.py check-updates --owner supdeme
 - 下载期间上游附件 ID 变化会拒绝运行、磁盘不足会在下载前失败、已发布 Release 的 prerelease 状态会同步。
 - 旧标题迁移覆盖已知历史格式、原库来源说明、附件缺失/大小/digest 不一致、额外附件、草稿和人工标题拒绝。
 - 版本标记、CLI 版本、Git 仓库预检、MAX_RELEASE_BYTES 上限和草稿轮询瞬时错误恢复均有测试。
+- 显式 `REPLACE_PUBLISHED_ASSETS` 修复只覆盖变化/缺失预期附件；manifest 记录 generator_version；check-updates 配置解析和 inventory 输出有测试或真实验证。
 
 执行：
 

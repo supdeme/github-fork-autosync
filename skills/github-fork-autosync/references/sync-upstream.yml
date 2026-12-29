@@ -8,6 +8,12 @@ on:
   schedule:
     - cron: "17 3 * * *"   # UTC 03:17 = 北京时间 11:17
   workflow_dispatch:
+    inputs:
+      confirm_replace_published_assets:
+        description: "仅在确认用上游当前附件替换已发布镜像时输入 REPLACE_PUBLISHED_ASSETS"
+        required: false
+        default: ""
+        type: string
 
 permissions:
   contents: write
@@ -26,6 +32,8 @@ jobs:
       DEFAULT_BRANCH: <DEFAULT_BRANCH>
       INCLUDE_PRERELEASES: <INCLUDE_PRERELEASES>
       MAX_RELEASE_BYTES: <MAX_RELEASE_BYTES>
+      AUTOSYNC_VERSION: "__VERSION__"
+      REPLACE_PUBLISHED_ASSETS: ${{ inputs.confirm_replace_published_assets }}
     steps:
       - name: Validate configuration
         shell: bash
@@ -523,7 +531,8 @@ jobs:
                   upstream_body = upstream_release.get("body") or ""
                   manifest = {
                       "schema": 1,
-                      "generator": "github-fork-autosync-v2.1",
+                      "generator": "github-fork-autosync",
+                      "generator_version": os.environ["AUTOSYNC_VERSION"],
                       "source_repository": UPSTREAM,
                       "upstream_release_id": upstream_release["id"],
                       "tag": tag,
@@ -551,7 +560,8 @@ jobs:
                   # 4. 先确认同名 Release 确实由本镜像器创建；已发布镜像只允许无损增量补齐。
                   stage_removed = False
                   published_mode = False
-                  published_upstream_missing_paths = []
+                  published_upstream_paths = []
+                  published_explicit_replace = False
                   published_manifest_needs_upload = False
                   upstream_repo = UPSTREAM.split("/", 1)[1]
                   existing = find_release(TARGET, tag)
@@ -580,24 +590,41 @@ jobs:
                           return
                       print("现有已发布镜像需要检查：" + "；".join(problems))
                       asset_mismatches = [name for name in status["mismatched"] if name != MANIFEST_NAME]
-                      if status["extras"] or asset_mismatches:
+                      if status["extras"]:
                           raise CommandError(
-                              "已发布镜像与上游不一致，拒绝使用 --clobber 自动覆盖；请人工处理："
+                              "已发布镜像包含非预期附件，拒绝自动修复；请人工处理："
                               + "；".join(problems)
+                          )
+                      replace_confirmed = (
+                          os.environ.get("REPLACE_PUBLISHED_ASSETS") == "REPLACE_PUBLISHED_ASSETS"
+                      )
+                      if asset_mismatches and not replace_confirmed:
+                          raise CommandError(
+                              "已发布镜像与上游不一致，拒绝自动覆盖。确认上游确实替换了同 tag 附件后，"
+                              "手动派发 workflow_dispatch 并在 confirm_replace_published_assets 输入 "
+                              "REPLACE_PUBLISHED_ASSETS：" + "；".join(problems)
                           )
                       paths_by_name = {item["name"]: stage / item["name"] for item in verified_assets}
                       paths_by_name[MANIFEST_NAME] = manifest_path
-                      published_upstream_missing_paths = [
-                          paths_by_name[name] for name in status["missing"] if name != MANIFEST_NAME
-                      ]
+                      upstream_missing = [name for name in status["missing"] if name != MANIFEST_NAME]
+                      if asset_mismatches:
+                          published_explicit_replace = True
+                          replace_names = list(dict.fromkeys([*asset_mismatches, *upstream_missing]))
+                          published_upstream_paths = [paths_by_name[name] for name in replace_names]
+                          print(
+                              "已收到 REPLACE_PUBLISHED_ASSETS 显式确认，将只覆盖以下变化/缺失的上游附件："
+                              + ", ".join(replace_names)
+                          )
+                      else:
+                          published_upstream_paths = [paths_by_name[name] for name in upstream_missing]
                       published_manifest_needs_upload = (
                           MANIFEST_NAME in status["missing"] or MANIFEST_NAME in status["mismatched"]
                       )
-                      if not published_upstream_missing_paths and not published_manifest_needs_upload:
+                      if not published_upstream_paths and not published_manifest_needs_upload:
                           raise CommandError("已发布镜像存在无法自动修复的问题：" + "；".join(problems))
-                      if published_upstream_missing_paths:
+                      if published_upstream_paths and not published_explicit_replace:
                           print(
-                              f"已发布镜像缺少 {len(published_upstream_missing_paths)} 个上游附件，"
+                              f"已发布镜像缺少 {len(published_upstream_paths)} 个上游附件，"
                               "仅增量补齐，不使用 --clobber"
                           )
                       if published_manifest_needs_upload:
@@ -643,12 +670,29 @@ jobs:
 
                   # 6. 草稿用 --clobber 安全重试；已发布镜像只补缺失的上游附件，生成清单单独刷新。
                   if published_mode:
-                      for start in range(0, len(published_upstream_missing_paths), BATCH_SIZE):
-                          batch = published_upstream_missing_paths[start : start + BATCH_SIZE]
-                          upload_missing_additive(tag, batch, expected)
-                      if published_upstream_missing_paths:
+                      if published_explicit_replace:
+                          for start in range(0, len(published_upstream_paths), BATCH_SIZE):
+                              batch = published_upstream_paths[start : start + BATCH_SIZE]
+                              gh(
+                                  "release",
+                                  "upload",
+                                  "--repo",
+                                  TARGET,
+                                  "--clobber",
+                                  "--",
+                                  tag,
+                                  *map(str, batch),
+                              )
                           print(
-                              f"uploaded {len(published_upstream_missing_paths)} missing upstream files without clobber"
+                              f"replaced {len(published_upstream_paths)} explicitly confirmed upstream files"
+                          )
+                      else:
+                          for start in range(0, len(published_upstream_paths), BATCH_SIZE):
+                              batch = published_upstream_paths[start : start + BATCH_SIZE]
+                              upload_missing_additive(tag, batch, expected)
+                      if published_upstream_paths and not published_explicit_replace:
+                          print(
+                              f"uploaded {len(published_upstream_paths)} missing upstream files without clobber"
                           )
                       if published_manifest_needs_upload:
                           gh(

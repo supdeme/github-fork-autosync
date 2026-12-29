@@ -25,7 +25,8 @@ class RenderTests(unittest.TestCase):
         self.assertIn('DEFAULT_BRANCH: "release/main"', rendered)
         self.assertIn('INCLUDE_PRERELEASES: "true"', rendered)
         self.assertIn("MAX_RELEASE_BYTES: 0", rendered)
-        self.assertIn("# github-fork-autosync-version: 2.3.0", rendered)
+        self.assertIn("# github-fork-autosync-version: 2.4.0", rendered)
+        self.assertIn('AUTOSYNC_VERSION: "2.4.0"', rendered)
         self.assertIn("# Upstream-URL: https://github.com/acme/widget", rendered)
         self.assertNotIn("__UPSTREAM_URL__", rendered)
         self.assertNotIn("<OWNER>/<REPO>", rendered)
@@ -33,6 +34,17 @@ class RenderTests(unittest.TestCase):
         self.assertNotIn("<INCLUDE_PRERELEASES>", rendered)
         self.assertNotIn("<MAX_RELEASE_BYTES>", rendered)
         self.assertNotIn("__VERSION__", rendered)
+        self.assertEqual(
+            fork_autosync.parse_workflow_settings(rendered),
+            {
+                "version": "2.4.0",
+                "upstream": "acme/widget",
+                "branch": "release/main",
+                "include_prereleases": "true",
+                "max_release_bytes": "0",
+                "upstream_url": "https://github.com/acme/widget",
+            },
+        )
 
     def test_render_can_select_stable_releases_only(self) -> None:
         rendered = fork_autosync.render_workflow(
@@ -50,7 +62,7 @@ class RenderTests(unittest.TestCase):
         with contextlib.redirect_stdout(output), self.assertRaises(SystemExit) as raised:
             fork_autosync.main(["--version"])
         self.assertEqual(raised.exception.code, 0)
-        self.assertIn("2.3.0", output.getvalue())
+        self.assertIn("2.4.0", output.getvalue())
 
     def test_render_quotes_yaml_special_branch_names(self) -> None:
         rendered = fork_autosync.render_workflow("acme/widget", "!hotfix")

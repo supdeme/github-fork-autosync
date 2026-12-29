@@ -1,5 +1,15 @@
 # 变更记录
 
+## v2.4.0
+
+- workflow_dispatch 新增 `confirm_replace_published_assets`：默认仍拒绝覆盖已发布上游附件；仅输入精确确认串 `REPLACE_PUBLISHED_ASSETS` 后，才用 `--clobber` 替换变化或缺失的预期附件，额外附件仍拒绝。
+- manifest 改为 `generator: github-fork-autosync` 并新增 `generator_version`，与工作流头和 CLI 版本统一；保持内容确定性，不加入运行时间戳。
+- `check-updates` 区分 missing、legacy、query_error、config_drift；新增 `--only-with-workflow`、`--ignore`、`--verify-config`，临时 API 错误不再误报为缺失。
+- 新增只读 `inventory --repo`，统计自动镜像 Release 数量、附件数、声明大小、manifest 状态及累计占用，支持 JSON，不删除对象。
+- 新增 `docs/live-smoke.md`，固定真实 GitHub API 测试清单与清理边界，不把破坏性测试放入自动触发链。
+- version 环境变量注入工作流，渲染同时校验 `__VERSION__` 全部替换。
+- 测试扩充到 47 项，新增显式发布附件替换、manifest generator_version 和配置解析断言。
+
 ## v2.3.0
 
 - 工作流头部写入 `github-fork-autosync-version`，CLI 新增 `--version` 与 `check-updates --owner`，统一版本常量并检测缺失/旧版 Fork。

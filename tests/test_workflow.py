@@ -48,6 +48,7 @@ def load_mirror_module() -> types.ModuleType:
             "DEFAULT_BRANCH": "main",
             "INCLUDE_PRERELEASES": "true",
             "MAX_RELEASE_BYTES": "0",
+            "AUTOSYNC_VERSION": "2.4.0",
         },
         clear=False,
     ):
@@ -317,6 +318,7 @@ class ReleaseFlowTests(unittest.TestCase):
             "UPSTREAM": "upstream/demo",
             "TARGET_REPOSITORY": "me/demo",
             "DEFAULT_BRANCH": "main",
+            "AUTOSYNC_VERSION": "2.4.0",
         }
 
     def invoke(self, fake: FakeGitHub) -> tuple[int, str, str]:
@@ -346,6 +348,8 @@ class ReleaseFlowTests(unittest.TestCase):
         self.assertEqual(names, {"安装 包.zip", "checksums.txt", "fork-autosync-manifest.json"})
         manifest = json.loads(fake.target_files[("v1.2.3", "fork-autosync-manifest.json")])
         self.assertEqual(manifest["source_repository"], "upstream/demo")
+        self.assertEqual(manifest["generator"], "github-fork-autosync")
+        self.assertEqual(manifest["generator_version"], "2.4.0")
         self.assertEqual(manifest["upstream_release_id"], 101)
         self.assertEqual(len(manifest["assets"]), 2)
         self.assertIn("mirror verified", stdout)
@@ -487,9 +491,45 @@ class ReleaseFlowTests(unittest.TestCase):
 
         code, stdout, stderr = self.invoke(fake)
         self.assertEqual(code, 1)
-        self.assertIn("拒绝使用 --clobber 自动覆盖", stderr)
+        self.assertIn("拒绝自动覆盖", stderr)
+        self.assertIn("REPLACE_PUBLISHED_ASSETS", stderr)
         self.assertEqual(fake.upload_calls, before)
         self.assertEqual(fake.target_files[("v1.2.3", "checksums.txt")], b"checksums")
+
+    def test_explicit_confirmation_replaces_only_changed_and_missing_upstream_assets(self) -> None:
+        fake = FakeGitHub()
+        code, stdout, stderr = self.invoke(fake)
+        self.assertEqual(code, 0, stderr)
+
+        new_checksums = b"updated checksums"
+        new_asset = b"brand new asset"
+        fake.files["checksums.txt"] = new_checksums
+        fake.files["new.bin"] = new_asset
+        checksums = next(asset for asset in fake.upstream_assets if asset["name"] == "checksums.txt")
+        checksums["size"] = len(new_checksums)
+        checksums["digest"] = "sha256:" + hashlib.sha256(new_checksums).hexdigest()
+        fake.upstream_assets.append(
+            {
+                "name": "new.bin",
+                "id": 1002,
+                "size": len(new_asset),
+                "digest": "sha256:" + hashlib.sha256(new_asset).hexdigest(),
+                "state": "uploaded",
+            }
+        )
+        self.environment["REPLACE_PUBLISHED_ASSETS"] = "REPLACE_PUBLISHED_ASSETS"
+        before_uploads = len(fake.uploads)
+
+        code, stdout, stderr = self.invoke(fake)
+        self.assertEqual(code, 0, stderr)
+        self.assertIn("显式确认", stdout)
+        self.assertIn("explicitly confirmed upstream files", stdout)
+        self.assertEqual(fake.target_files[("v1.2.3", "checksums.txt")], new_checksums)
+        self.assertEqual(fake.target_files[("v1.2.3", "new.bin")], new_asset)
+        self.assertEqual(fake.target_files[("v1.2.3", "安装 包.zip")], b"release bytes")
+        new_uploads = fake.uploads[before_uploads:]
+        self.assertTrue(any(upload["clobber"] and "checksums.txt" in upload["names"] for upload in new_uploads))
+        self.assertIn("mirror verified", stdout)
 
     def test_published_manifest_refreshes_when_only_upstream_notes_change(self) -> None:
         fake = FakeGitHub()

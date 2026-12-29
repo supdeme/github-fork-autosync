@@ -15,7 +15,7 @@ from urllib.parse import quote
 
 
 ROOT = Path(__file__).resolve().parents[1]
-SKILL_VERSION = "2.3.0"
+SKILL_VERSION = "2.4.0"
 TEMPLATE = ROOT / "skills" / "github-fork-autosync" / "references" / "sync-upstream.yml"
 UPSTREAM_VALUE = "<OWNER>/<REPO>"
 BRANCH_VALUE = "<DEFAULT_BRANCH>"
@@ -26,6 +26,7 @@ UPSTREAM_LINE = "      UPSTREAM: <OWNER>/<REPO>"
 BRANCH_LINE = "      DEFAULT_BRANCH: <DEFAULT_BRANCH>"
 PRERELEASE_LINE = "      INCLUDE_PRERELEASES: <INCLUDE_PRERELEASES>"
 MAX_RELEASE_LINE = "      MAX_RELEASE_BYTES: <MAX_RELEASE_BYTES>"
+VERSION_ENV_LINE = '      AUTOSYNC_VERSION: "__VERSION__"'
 UPSTREAM_URL_LINE = "# Upstream-URL: __UPSTREAM_URL__"
 VERSION_LINE = "# github-fork-autosync-version: __VERSION__"
 MANIFEST_NAME = "fork-autosync-manifest.json"
@@ -74,6 +75,7 @@ def render_workflow(
         or template.count(BRANCH_LINE) != 1
         or template.count(PRERELEASE_LINE) != 1
         or template.count(MAX_RELEASE_LINE) != 1
+        or template.count(VERSION_ENV_LINE) != 1
         or template.count(UPSTREAM_URL_LINE) != 1
         or template.count(VERSION_LINE) != 1
     ):
@@ -89,6 +91,9 @@ def render_workflow(
         MAX_RELEASE_LINE,
         f"      MAX_RELEASE_BYTES: {max_release_bytes}",
     ).replace(
+        VERSION_ENV_LINE,
+        f"      AUTOSYNC_VERSION: {json.dumps(SKILL_VERSION)}",
+    ).replace(
         UPSTREAM_URL_LINE,
         f"# Upstream-URL: https://github.com/{upstream}",
     ).replace(
@@ -97,7 +102,13 @@ def render_workflow(
     )
     if any(
         value in rendered
-        for value in (UPSTREAM_VALUE, BRANCH_VALUE, PRERELEASE_VALUE, MAX_RELEASE_VALUE, "__VERSION__")
+        for value in (
+            UPSTREAM_VALUE,
+            BRANCH_VALUE,
+            PRERELEASE_VALUE,
+            MAX_RELEASE_VALUE,
+            "__VERSION__",
+        )
     ):
         raise RuntimeError("模板仍包含未替换的占位符")
     return rendered.replace("\r\n", "\n")
@@ -419,49 +430,169 @@ def version_tuple(version: str) -> tuple[int, ...]:
     return tuple(int(part) for part in version.split("."))
 
 
+def parse_workflow_settings(workflow_text: str) -> dict[str, str | None]:
+    def setting(name: str) -> str | None:
+        match = re.search(rf'^\s+{name}:\s*["\']?([^"\'\s#]+)', workflow_text, re.MULTILINE)
+        return match.group(1) if match else None
+
+    url_match = re.search(r"^# Upstream-URL: (\S+)\s*$", workflow_text, re.MULTILINE)
+    return {
+        "version": parse_workflow_version(workflow_text),
+        "upstream": setting("UPSTREAM"),
+        "branch": setting("DEFAULT_BRANCH"),
+        "include_prereleases": setting("INCLUDE_PRERELEASES"),
+        "max_release_bytes": setting("MAX_RELEASE_BYTES"),
+        "upstream_url": url_match.group(1) if url_match else None,
+    }
+
+
 def command_check_updates(args: argparse.Namespace) -> int:
     if not re.fullmatch(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})", args.owner):
         raise ValueError("owner 必须是合法的 GitHub 用户名或组织名")
+    ignored = {
+        value.strip().casefold()
+        for value in (args.ignore or "").split(",")
+        if value.strip()
+    }
     current_user = gh_api_json("user").get("login")
     if current_user and str(current_user).casefold() == args.owner.casefold():
         repos = gh_api_paginated("user/repos?affiliation=owner&visibility=all&per_page=100")
     else:
         repos = gh_api_paginated(f"users/{args.owner}/repos?type=owner&per_page=100")
-    forks = [repo for repo in repos if repo.get("fork")]
+    forks = [
+        repo
+        for repo in repos
+        if repo.get("fork")
+        and repo["full_name"].casefold() not in ignored
+        and repo["name"].casefold() not in ignored
+    ]
 
     def inspect(repo: dict) -> dict:
         full_name = repo["full_name"]
         branch = repo["default_branch"]
+        text = None
         try:
             content_response = gh_api_json(
                 f"repos/{full_name}/contents/.github/workflows/sync-upstream.yml?ref={branch}"
             )
             text = base64.b64decode(content_response.get("content", "")).decode("utf-8", errors="replace")
             installed = parse_workflow_version(text)
-        except (RuntimeError, ValueError):
+        except (RuntimeError, ValueError) as error:
+            if "HTTP 404" in str(error):
+                if args.only_with_workflow:
+                    return {"_skip": True}
+                return {"repo": full_name, "installed": None, "latest": SKILL_VERSION, "status": "missing", "error": ""}
+            return {
+                "repo": full_name,
+                "installed": None,
+                "latest": SKILL_VERSION,
+                "status": "query_error",
+                "error": str(error),
+            }
+        try:
+            installed = parse_workflow_version(text or "")
+        except Exception:
             installed = None
+        config_issues: list[str] = []
+        if args.verify_config and text is not None:
+            settings = parse_workflow_settings(text)
+            try:
+                details = gh_api_json(f"repos/{full_name}")
+                parent = details.get("parent") or {}
+                expected_upstream = parent.get("full_name")
+                expected_branch = parent.get("default_branch")
+                if expected_upstream and settings["upstream"] != expected_upstream:
+                    config_issues.append(f"UPSTREAM={settings['upstream']} != {expected_upstream}")
+                expected_url = f"https://github.com/{expected_upstream}" if expected_upstream else None
+                if expected_url and settings["upstream_url"] != expected_url:
+                    config_issues.append(f"Upstream-URL={settings['upstream_url']} != {expected_url}")
+                if expected_branch and settings["branch"] != expected_branch:
+                    config_issues.append(f"DEFAULT_BRANCH={settings['branch']} != {expected_branch}")
+            except RuntimeError as error:
+                config_issues.append(f"无法读取 parent 做配置校验：{error}")
+            if settings["include_prereleases"] not in ("true", "false"):
+                config_issues.append("INCLUDE_PRERELEASES 不是 true/false")
+            if settings["max_release_bytes"] is None or not str(settings["max_release_bytes"]).isdigit():
+                config_issues.append("MAX_RELEASE_BYTES 不是非负整数")
         if installed is None:
-            state = "missing_or_legacy"
+            state = "legacy"
         elif version_tuple(installed) < version_tuple(SKILL_VERSION):
             state = "outdated"
         elif version_tuple(installed) > version_tuple(SKILL_VERSION):
             state = "newer_than_cli"
         else:
             state = "current"
-        return {"repo": full_name, "installed": installed, "latest": SKILL_VERSION, "status": state}
+        if state == "current" and config_issues:
+            state = "config_drift"
+        return {
+            "repo": full_name,
+            "installed": installed,
+            "latest": SKILL_VERSION,
+            "status": state,
+            "config_issues": config_issues,
+        }
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=6) as executor:
-        results = list(executor.map(inspect, sorted(forks, key=lambda item: item["full_name"].casefold())))
+        results = [
+            item
+            for item in executor.map(inspect, sorted(forks, key=lambda item: item["full_name"].casefold()))
+            if not item.get("_skip")
+        ]
     if args.json:
         print(json.dumps(results, ensure_ascii=False, indent=2))
     else:
         for item in results:
-            print(f"{item['status']:16} {item['repo']} installed={item['installed'] or '-'} latest={item['latest']}")
+            line = f"{item['status']:16} {item['repo']} installed={item['installed'] or '-'} latest={item['latest']}"
+            if item.get("config_issues"):
+                line += " · " + "；".join(item["config_issues"])
+            if item.get("error"):
+                line += " · " + item["error"]
+            print(line)
         counts = {}
         for item in results:
             counts[item["status"]] = counts.get(item["status"], 0) + 1
         print("汇总：" + "，".join(f"{key}={value}" for key, value in sorted(counts.items())))
-    return 1 if any(item["status"] in ("outdated", "missing_or_legacy") for item in results) else 0
+    return 1 if any(item["status"] not in ("current", "newer_than_cli") for item in results) else 0
+
+
+def command_inventory(args: argparse.Namespace) -> int:
+    validate_repo_slug(args.repo, "目标仓库")
+    details = gh_api_json(f"repos/{args.repo}")
+    parent = details.get("parent") or {}
+    releases = gh_api_paginated(f"repos/{args.repo}/releases?per_page=100")
+    markers = (CANONICAL_TITLE_SUFFIX, *LEGACY_TITLE_SUFFIXES)
+    rows = []
+    for release in releases:
+        title = str(release.get("name") or "")
+        if not any(title.casefold().endswith(marker.casefold()) for marker in markers):
+            continue
+        assets = release.get("assets") or []
+        manifest_present = any(asset.get("name") == MANIFEST_NAME for asset in assets)
+        upstream_assets = [asset for asset in assets if asset.get("name") != MANIFEST_NAME]
+        rows.append(
+            {
+                "tag": release.get("tag_name"),
+                "title": title,
+                "draft": bool(release.get("draft")),
+                "prerelease": bool(release.get("prerelease")),
+                "published_at": release.get("published_at"),
+                "asset_count": len(upstream_assets),
+                "total_bytes": sum(int(asset.get("size") or 0) for asset in assets),
+                "manifest_present": manifest_present,
+            }
+        )
+    if args.json:
+        print(json.dumps(rows, ensure_ascii=False, indent=2))
+    else:
+        upstream = parent.get("full_name") or "(未读取到 parent)"
+        print(f"目标：{args.repo}；上游：{upstream}；自动镜像 Release：{len(rows)}")
+        for row in rows:
+            print(
+                f"{row['tag']} · {row['title']} · 上游附件={row['asset_count']} · "
+                f"总大小={row['total_bytes']} bytes · manifest={row['manifest_present']}"
+            )
+        print(f"累计：{len(rows)} 个镜像，{sum(row['total_bytes'] for row in rows)} bytes")
+    return 0
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -511,8 +642,16 @@ def build_parser() -> argparse.ArgumentParser:
         help="检查某个账号下所有 Fork 的同步工作流版本",
     )
     check.add_argument("--owner", required=True, help="GitHub 用户名或组织名")
+    check.add_argument("--only-with-workflow", action="store_true", help="忽略没有同步工作流的 Fork")
+    check.add_argument("--ignore", help="逗号分隔的仓库名或 owner/repo，忽略这些 Fork")
+    check.add_argument("--verify-config", action="store_true", help="额外校验 parent、Upstream-URL、分支和配置格式")
     check.add_argument("--json", action="store_true", help="输出 JSON")
     check.set_defaults(handler=command_check_updates)
+
+    inventory = subparsers.add_parser("inventory", help="只读统计自动镜像 Release 的数量和占用空间")
+    inventory.add_argument("--repo", required=True, help="目标 Fork 仓库 owner/repo")
+    inventory.add_argument("--json", action="store_true", help="输出 JSON")
+    inventory.set_defaults(handler=command_inventory)
     return parser
 
 

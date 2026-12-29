@@ -13,7 +13,7 @@
 - Actions 左侧没有工作流：确认文件路径是 `.github/workflows/sync-upstream.yml`，且文件在 Fork 默认分支上。
 - YAML 报无效：优先用 `scripts/fork_autosync.py install` 生成；手工粘贴若破坏缩进，用上传文件而不是网页编辑器键盘注入。
 - `# Upstream-URL: __UPSTREAM_URL__` 仍存在：手工安装时把整行替换为 `# Upstream-URL: https://github.com/owner/repo`，或用 `fork_autosync.py render/install` 重新生成。
-- `github-fork-autosync-version: __VERSION__` 仍存在：手工安装时替换为当前版本，例如 `2.3.0`；或用脚本重新渲染。
+- `github-fork-autosync-version: __VERSION__` 仍存在：手工安装时替换为当前版本，例如 `2.4.0`；`AUTOSYNC_VERSION: "__VERSION__"` 也要一起替换，或用脚本重新渲染。
 - `目标目录不是 Git 仓库`：确认 `--repo` 指向 Fork 的 checkout，不要指向空目录；只生成/覆盖文件时可显式加 `--skip-git-check`。
 - 上游默认分支不是 `main`：改 `DEFAULT_BRANCH`；如果 Fork 默认分支不同，确保默认分支也有同一份工作流文件以完成注册。
 
@@ -40,7 +40,9 @@
 - `已发布镜像缺少 ... 个上游附件，仅增量补齐，不使用 --clobber`：这是正常的无损修复路径，只会上传缺失的上游附件。若上传响应丢失或批次部分成功，日志会出现 `只重试仍缺失的 ... 个附件`；已经成功的附件不会被重复提交。
 - `已发布镜像的来源清单缺失或过期，只刷新生成清单`：上游只改了标题、说明或预发布标记，或旧镜像缺少清单。`--clobber` 仅作用于工具生成的 `fork-autosync-manifest.json`，不会覆盖任何上游附件。
 - `增量上传后发现同名附件状态不一致，拒绝覆盖`：增量上传失败后回读发现同名附件不完整或摘要异常。保留现场并人工检查，不要改成 `--clobber` 重跑。
-- `已发布镜像与上游不一致，拒绝使用 --clobber 自动覆盖`：已有附件大小、状态或哈希异常。保留现场并人工比对，必要时发布一个全新的修正镜像。
+- `已发布镜像与上游不一致，拒绝自动覆盖`：已有附件大小、状态或哈希异常。保留现场并人工比对。
+- `已发布镜像与上游不一致，拒绝自动覆盖`：先确认上游是否真的在同 tag 下替换了附件。确认后在 Actions 手动 Run workflow，给 `confirm_replace_published_assets` 输入精确值 `REPLACE_PUBLISHED_ASSETS`；错字或 `true` 都不会触发覆盖。
+- `replaced ... explicitly confirmed upstream files`：显式确认修复已执行；工作流仍会核对最终附件 digest 并刷新 manifest。
 - `上游 Release 在下载期间发生变化`：下载前后读取到的 Release/附件 ID、大小、状态或 digest 不同。直接重跑即可；不要删除已下载临时目录或复用旧 manifest，工作流会重新获取一致快照。
 - `runner 可用磁盘不足`：附件总量加 256 MiB 安全预留超过 runner 可用空间。换用更大 runner、减少单个 Release 附件，或在下载前人工评估；不要删除安全预留后硬跑。
 - `超过 MAX_RELEASE_BYTES=... 上限`：这是配置的显式容量策略，不是下载损坏。调高上限或保持跳过；不要通过删除附件绕过。
@@ -72,8 +74,10 @@
 
 ## 版本巡检
 
-- `fork_autosync.py --version` 与工作流头部版本应一致；旧工作流没有该标记时会显示为 `missing_or_legacy`。
+- `fork_autosync.py --version` 与工作流头部版本应一致；无文件显示 `missing`，有文件但无版本标记显示 `legacy`。
 - `check-updates --owner <账号>` 只读扫描所有 Fork；退出码 1 表示至少一个仓库缺失或落后，不代表命令执行失败。
+- `check-updates` 的 `query_error` 表示 API 临时错误，不等同于 missing/legacy；`config_drift` 表示版本是 current 但 parent、Upstream-URL、分支或配置格式异常，可用 `--only-with-workflow`、`--ignore` 缩小范围。
+- `inventory --repo owner/repo` 只读统计自动镜像 Release 占用；它不会执行清理或删除。
 
 ## 验收 API 提示
 

@@ -1,4 +1,4 @@
-# GitHub Fork 自动同步器 v2.4.0
+# GitHub Fork 自动同步器 v2.5.0
 
 把别人的 GitHub 仓库复制到自己账号下，每天跟随上游默认分支，并把上游最新一个已发布 Release 的附件原样备份到自己仓库。
 
@@ -17,11 +17,11 @@
 
 每天 UTC `03:17`（北京时间 `11:17`）以及手动触发时运行一次：
 
-1. 把上游指定分支的当前快照与 Fork 对齐。
+1. 在 Git 暂存区组装上游快照，核对 Fork 的工作流目录与同步前完全一致。校验失败就停止，不提交运行器里的临时文件。
 2. 除 `.github/workflows/` 外，非 workflow 文件以**上游版本为准**：上游改了会覆盖，上游删了也会删除。
-3. 检查上游最新已发布 Release，在临时目录下载全部附件并计算 SHA-256。上游 API 提供 `digest` 时，两边的值必须一致。
+3. 检查上游最新已发布 Release。两端附件的名称、大小、状态、SHA-256 和来源清单都吻合时，跳过下载。首次备份或无法确认时，下载上游附件并计算 SHA-256，核对上游提供的摘要。
 4. 新镜像先创建为**草稿**，分批上传附件和来源清单，再从 GitHub API 核对文件名、大小、状态和 digest。
-5. 全部通过后才把草稿发布；中途失败时保留草稿，下一次运行可继续补齐。
+5. 默认校验通过后发布；启用 `--keep-draft` 时只保留已校验的草稿。中途失败时保留草稿，下一次运行可继续补齐。
 6. 上传数量没有硬编码，附件名直接采用 GitHub API 的规范化结果；调用 `gh` 时使用参数数组，不拼接 shell 命令。GitHub 上传时会把空格替换成点，镜像不依赖本地原始文件名。
 
 因此这里没有传统 merge 冲突，因为 Fork 不是拿来保留本地修改的。想长期保存自己的改动，请另建分支或仓库，或向上游提交 Pull Request。
@@ -53,6 +53,8 @@ python scripts/fork_autosync.py install `
 
 默认会镜像最新一个已发布 Release，包括 prerelease。若只想跟随最新稳定版，在 `install` 或 `render` 后加 `--stable-only`。
 
+**只备份，不公开发布**：在 `install` 或 `render` 后加 `--keep-draft`。草稿标题以「（仅草稿备份）」结尾，使用有推送权限的账号查看 [GitHub Releases 列表](https://docs.github.com/en/rest/releases/releases#list-releases)。草稿仍存放在 GitHub，仓库写入者可以手动发布它。两种模式遇到对方的同名版本会停止；更新工作流时应保留原模式。若上游不允许复制附件，不要开启附件镜像。
+
 需要限制单个 Release 的附件总量时，可加 `--max-release-bytes <字节数>`；默认 `0` 表示不限制。`install` 默认要求目标目录是 Git 仓库并打印当前分支，纯文件渲染或特殊目录可加 `--skip-git-check`。
 
 只想生成文件内容可以执行：
@@ -69,13 +71,14 @@ python scripts/fork_autosync.py render --upstream 原作者/原仓库 --branch m
 .github/workflows/sync-upstream.yml
 ```
 
-模板只要求替换四个配置值：
+替换模板中的四个占位值，按需调整已有的 `KEEP_DRAFT`：
 
 ```yaml
 UPSTREAM: <OWNER>/<REPO>       # 改成上游的 原作者/原仓库
 DEFAULT_BRANCH: <DEFAULT_BRANCH>  # 一般是 main，也可能是 master
 INCLUDE_PRERELEASES: "true"     # false 时只选最新稳定版，跳过 prerelease
 MAX_RELEASE_BYTES: 0            # 0 不限制；否则超过附件总量上限就提前失败
+KEEP_DRAFT: "false"             # true 时仅存为草稿，不公开发布
 ```
 
 还要把文件头部的原库地址占位符替换为真实地址：
@@ -89,8 +92,8 @@ MAX_RELEASE_BYTES: 0            # 0 不限制；否则超过附件总量上限�
 同时把两处 `__VERSION__` 替换为当前 skill 版本（文件头与 `AUTOSYNC_VERSION`）：
 
 ```yaml
-# github-fork-autosync-version: 2.4.0
-AUTOSYNC_VERSION: "2.4.0"
+# github-fork-autosync-version: 2.5.0
+AUTOSYNC_VERSION: "2.5.0"
 ```
 
 不要填自己的用户名作为 `UPSTREAM`，否则会同步自己。文件名必须是 `.yml` 或 `.yaml`；GitHub Actions 只识别默认分支上的工作流配置。
@@ -133,6 +136,7 @@ GitHub 还会在部分公共 Fork 上自动禁用整个 Actions，并在页面�
 - Release 步骤：
   - 上游没有已发布 Release：`upstream has no published releases, skip mirroring`；
   - 已有完整镜像：`already mirrored and verified: <tag>`；
+  - 仅草稿模式成功：`draft mirror verified: <tag>`；
   - 新镜像成功：`published verified mirror release: <tag>` 和 `mirror verified: <tag>`；
   - 失败时任务以红色结束，错误前缀为 `::error::`。
 
@@ -140,7 +144,7 @@ GitHub 还会在部分公共 Fork 上自动禁用整个 Actions，并在页面�
 
 ## Release 镜像如何自愈
 
-旧版模板可能留下已发布但少附件或没有来源清单的镜像。新版只接管标题严格等于“上游仓库名 + tag +（自动镜像备份）”，或旧版“上游仓库名 + tag +（镜像备份）”的 Release；同 tag 的人工 Release 会直接报错，绝不会被改名、覆盖或代为发布。
+旧版模板可能留下已发布但少附件或没有来源清单的镜像。默认模式只接管标题严格等于“上游仓库名 + tag +（自动镜像备份）”，或旧版“上游仓库名 + tag +（镜像备份）”的 Release。仅草稿模式只认“上游仓库名 + tag +（仅草稿备份）”且尚未发布的草稿。请勿把这些保留标题用于人工 Release。
 
 规则如下：
 
@@ -236,7 +240,9 @@ python scripts/fork_autosync.py inventory --repo supdeme/example
 
 本仓库的测试不访问网络，使用内存模拟的 `gh` 覆盖：
 
-- 四个配置值的 YAML 安全引用、完整分支名校验与 Actions 表达式注入拒绝；
+- 工作流参数、特殊分支名的生成和回读、Actions 表达式注入拒绝；
+- 使用临时 Git 仓库验证上游文件新增与删除、工作流保留、未跟踪文件排除和重复运行；
+- 仅草稿备份、跨模式拒绝接管、完整镜像免下载和预发布标记纠正；
 - 安装时不破坏不同内容的已有文件，显式 `--force` 才覆盖；
 - 内嵌 Python 的语法、并发、超时和工作流配置；
 - 附件缺失、大小错误、digest 错误、额外附件与自校验；

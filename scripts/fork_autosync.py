@@ -15,7 +15,7 @@ from urllib.parse import quote
 
 
 ROOT = Path(__file__).resolve().parents[1]
-SKILL_VERSION = "2.4.0"
+SKILL_VERSION = "2.5.0"
 TEMPLATE = ROOT / "skills" / "github-fork-autosync" / "references" / "sync-upstream.yml"
 UPSTREAM_VALUE = "<OWNER>/<REPO>"
 BRANCH_VALUE = "<DEFAULT_BRANCH>"
@@ -26,11 +26,13 @@ UPSTREAM_LINE = "      UPSTREAM: <OWNER>/<REPO>"
 BRANCH_LINE = "      DEFAULT_BRANCH: <DEFAULT_BRANCH>"
 PRERELEASE_LINE = "      INCLUDE_PRERELEASES: <INCLUDE_PRERELEASES>"
 MAX_RELEASE_LINE = "      MAX_RELEASE_BYTES: <MAX_RELEASE_BYTES>"
+KEEP_DRAFT_LINE = '      KEEP_DRAFT: "false"'
 VERSION_ENV_LINE = '      AUTOSYNC_VERSION: "__VERSION__"'
 UPSTREAM_URL_LINE = "# Upstream-URL: __UPSTREAM_URL__"
 VERSION_LINE = "# github-fork-autosync-version: __VERSION__"
 MANIFEST_NAME = "fork-autosync-manifest.json"
 CANONICAL_TITLE_SUFFIX = "（自动镜像备份）"
+DRAFT_TITLE_SUFFIX = "（仅草稿备份）"
 LEGACY_TITLE_SUFFIXES = ("（镜像备份）", "(mirror)")
 
 
@@ -65,6 +67,7 @@ def render_workflow(
     branch: str,
     include_prereleases: bool = True,
     max_release_bytes: int = 0,
+    keep_draft: bool = False,
 ) -> str:
     validate_inputs(upstream, branch)
     if not isinstance(max_release_bytes, int) or max_release_bytes < 0:
@@ -75,6 +78,7 @@ def render_workflow(
         or template.count(BRANCH_LINE) != 1
         or template.count(PRERELEASE_LINE) != 1
         or template.count(MAX_RELEASE_LINE) != 1
+        or template.count(KEEP_DRAFT_LINE) != 1
         or template.count(VERSION_ENV_LINE) != 1
         or template.count(UPSTREAM_URL_LINE) != 1
         or template.count(VERSION_LINE) != 1
@@ -90,6 +94,9 @@ def render_workflow(
     ).replace(
         MAX_RELEASE_LINE,
         f"      MAX_RELEASE_BYTES: {max_release_bytes}",
+    ).replace(
+        KEEP_DRAFT_LINE,
+        '      KEEP_DRAFT: "true"' if keep_draft else KEEP_DRAFT_LINE,
     ).replace(
         VERSION_ENV_LINE,
         f"      AUTOSYNC_VERSION: {json.dumps(SKILL_VERSION)}",
@@ -126,6 +133,7 @@ def command_render(args: argparse.Namespace) -> int:
         args.branch,
         include_prereleases=not args.stable_only,
         max_release_bytes=args.max_release_bytes,
+        keep_draft=args.keep_draft,
     )
     if args.output:
         write_text_lf(Path(args.output), rendered)
@@ -160,6 +168,7 @@ def command_install(args: argparse.Namespace) -> int:
         args.branch,
         include_prereleases=not args.stable_only,
         max_release_bytes=args.max_release_bytes,
+        keep_draft=args.keep_draft,
     )
 
     if destination.exists():
@@ -432,8 +441,18 @@ def version_tuple(version: str) -> tuple[int, ...]:
 
 def parse_workflow_settings(workflow_text: str) -> dict[str, str | None]:
     def setting(name: str) -> str | None:
-        match = re.search(rf'^\s+{name}:\s*["\']?([^"\'\s#]+)', workflow_text, re.MULTILINE)
-        return match.group(1) if match else None
+        match = re.search(rf"^[ \t]+{name}:[ \t]*(.+)$", workflow_text, re.MULTILINE)
+        if not match:
+            return None
+        # 生成器使用 JSON 双引号；分支名中的 #、引号不是注释或分隔符。
+        value = match.group(1).strip()
+        if value.startswith('"'):
+            try:
+                return json.JSONDecoder().raw_decode(value)[0]
+            except ValueError:
+                return None
+        value = re.split(r"\s+#", value, maxsplit=1)[0].strip()
+        return value[1:-1].replace("''", "'") if value.startswith("'") and value.endswith("'") else value
 
     url_match = re.search(r"^# Upstream-URL: (\S+)\s*$", workflow_text, re.MULTILINE)
     return {
@@ -441,6 +460,7 @@ def parse_workflow_settings(workflow_text: str) -> dict[str, str | None]:
         "upstream": setting("UPSTREAM"),
         "branch": setting("DEFAULT_BRANCH"),
         "include_prereleases": setting("INCLUDE_PRERELEASES"),
+        "keep_draft": setting("KEEP_DRAFT"),
         "max_release_bytes": setting("MAX_RELEASE_BYTES"),
         "upstream_url": url_match.group(1) if url_match else None,
     }
@@ -473,7 +493,7 @@ def command_check_updates(args: argparse.Namespace) -> int:
         text = None
         try:
             content_response = gh_api_json(
-                f"repos/{full_name}/contents/.github/workflows/sync-upstream.yml?ref={branch}"
+                f"repos/{full_name}/contents/.github/workflows/sync-upstream.yml?ref={quote(branch, safe='')}"
             )
             text = base64.b64decode(content_response.get("content", "")).decode("utf-8", errors="replace")
             installed = parse_workflow_version(text)
@@ -489,10 +509,6 @@ def command_check_updates(args: argparse.Namespace) -> int:
                 "status": "query_error",
                 "error": str(error),
             }
-        try:
-            installed = parse_workflow_version(text or "")
-        except Exception:
-            installed = None
         config_issues: list[str] = []
         if args.verify_config and text is not None:
             settings = parse_workflow_settings(text)
@@ -512,6 +528,8 @@ def command_check_updates(args: argparse.Namespace) -> int:
                 config_issues.append(f"无法读取 parent 做配置校验：{error}")
             if settings["include_prereleases"] not in ("true", "false"):
                 config_issues.append("INCLUDE_PRERELEASES 不是 true/false")
+            if installed and version_tuple(installed) >= (2, 5, 0) and settings["keep_draft"] not in ("true", "false"):
+                config_issues.append("KEEP_DRAFT 不是 true/false")
             if settings["max_release_bytes"] is None or not str(settings["max_release_bytes"]).isdigit():
                 config_issues.append("MAX_RELEASE_BYTES 不是非负整数")
         if installed is None:
@@ -560,7 +578,7 @@ def command_inventory(args: argparse.Namespace) -> int:
     details = gh_api_json(f"repos/{args.repo}")
     parent = details.get("parent") or {}
     releases = gh_api_paginated(f"repos/{args.repo}/releases?per_page=100")
-    markers = (CANONICAL_TITLE_SUFFIX, *LEGACY_TITLE_SUFFIXES)
+    markers = (CANONICAL_TITLE_SUFFIX, DRAFT_TITLE_SUFFIX, *LEGACY_TITLE_SUFFIXES)
     rows = []
     for release in releases:
         title = str(release.get("name") or "")
@@ -604,6 +622,7 @@ def build_parser() -> argparse.ArgumentParser:
     render.add_argument("--upstream", required=True, help="上游仓库 owner/repo")
     render.add_argument("--branch", default="main", help="要同步的分支，默认 main")
     render.add_argument("--stable-only", action="store_true", help="只镜像最新稳定版，跳过 prerelease")
+    render.add_argument("--keep-draft", action="store_true", help="仅保存已校验的草稿，不公开发布")
     render.add_argument("--max-release-bytes", type=int, default=0, help="附件总量上限，0 表示不限制")
     render.add_argument("--output", help="输出文件；省略时写到标准输出")
     render.set_defaults(handler=command_render)
@@ -613,6 +632,7 @@ def build_parser() -> argparse.ArgumentParser:
     install.add_argument("--upstream", required=True, help="上游仓库 owner/repo")
     install.add_argument("--branch", default="main", help="要同步的分支，默认 main")
     install.add_argument("--stable-only", action="store_true", help="只镜像最新稳定版，跳过 prerelease")
+    install.add_argument("--keep-draft", action="store_true", help="仅保存已校验的草稿，不公开发布")
     install.add_argument("--max-release-bytes", type=int, default=0, help="附件总量上限，0 表示不限制")
     install.add_argument("--skip-git-check", action="store_true", help="允许写入非 Git 目录或跳过当前分支读取")
     install.add_argument("--force", action="store_true", help="覆盖已有且内容不同的工作流")

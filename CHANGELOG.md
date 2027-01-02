@@ -1,5 +1,12 @@
 # 变更记录
 
+## v2.5.0
+
+- 在 Git 索引内组装快照，明确保留 Fork 的工作流目录并校验，避免误提交运行器文件。使用完整分支引用，不抓取标签。
+- 双方附件及清单的大小、状态、SHA-256 全部吻合时跳过下载；缺少摘要仍走原校验流程。仅目标预发布标记有误时也会纠正。
+- 新增 `render/install --keep-draft`：完成校验后保留未发布草稿，两种模式不会相互接管。支持 `inventory` 统计和 `check-updates --verify-config` 检查。
+- 修复登录账号能看到上游草稿时的版本选择，以及配置检查时含 `#` 或引号的分支名被截断的问题。
+
 ## v2.4.0
 
 - workflow_dispatch 新增 `confirm_replace_published_assets`：默认仍拒绝覆盖已发布上游附件；仅输入精确确认串 `REPLACE_PUBLISHED_ASSETS` 后，才用 `--clobber` 替换变化或缺失的预期附件，额外附件仍拒绝。

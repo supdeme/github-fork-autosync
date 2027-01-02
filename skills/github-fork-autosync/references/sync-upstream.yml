@@ -32,6 +32,7 @@ jobs:
       DEFAULT_BRANCH: <DEFAULT_BRANCH>
       INCLUDE_PRERELEASES: <INCLUDE_PRERELEASES>
       MAX_RELEASE_BYTES: <MAX_RELEASE_BYTES>
+      KEEP_DRAFT: "false"
       AUTOSYNC_VERSION: "__VERSION__"
       REPLACE_PUBLISHED_ASSETS: ${{ inputs.confirm_replace_published_assets }}
     steps:
@@ -63,6 +64,10 @@ jobs:
             echo "::error::MAX_RELEASE_BYTES 必须是非负整数"
             exit 1
           fi
+          if [[ "$KEEP_DRAFT" != "true" && "$KEEP_DRAFT" != "false" ]]; then
+            echo "::error::KEEP_DRAFT 只能是 true 或 false"
+            exit 1
+          fi
 
       - name: Checkout fork
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -78,17 +83,22 @@ jobs:
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git remote add upstream "https://github.com/${UPSTREAM}.git"
-          git fetch --depth=1 upstream "$DEFAULT_BRANCH"
+          git fetch --no-tags --depth=1 upstream "refs/heads/$DEFAULT_BRANCH"
           BEFORE=$(git rev-parse HEAD)
           UPSTREAM_SHA=$(git rev-parse FETCH_HEAD)
 
-          # 用上游整棵树覆盖暂存区和工作区；上游已删除的文件也会被删除。
-          git read-tree -u --reset FETCH_HEAD
-
-          # GITHUB_TOKEN 无权修改 .github/workflows，因此保留 Fork 自己的版本。
-          rm -rf .github/workflows
-          git checkout "$BEFORE" -- .github/workflows 2>/dev/null || true
-          git add -A
+          # 仅组装索引，不把 runner 的临时文件、换行转换或未跟踪文件带进快照。
+          git read-tree "$UPSTREAM_SHA"
+          OLD_WORKFLOWS=$(git ls-tree "$BEFORE" -- .github/workflows)
+          NEW_WORKFLOWS=$(git ls-tree "$UPSTREAM_SHA" -- .github/workflows)
+          if [[ "$OLD_WORKFLOWS" != "$NEW_WORKFLOWS" ]]; then
+            git restore --staged --source="$BEFORE" -- .github/workflows
+          fi
+          # 恢复失败就停止，不能把上游的工作流变更推到 Fork。
+          git diff --cached --exit-code --quiet "$BEFORE" -- .github/workflows || {
+            echo "::error::Fork 的工作流目录未能原样保留"
+            exit 1
+          }
 
           if git diff --cached --quiet; then
             echo "already up to date with upstream $UPSTREAM_SHA"
@@ -99,7 +109,7 @@ jobs:
             -m "chore(sync): align with upstream ${UPSTREAM_SHA:0:7}" \
             -m "Upstream-Repository: ${UPSTREAM}" \
             -m "Upstream-Commit: ${UPSTREAM_SHA}"
-          git push origin "HEAD:${DEFAULT_BRANCH}"
+          git push origin "HEAD:refs/heads/${DEFAULT_BRANCH}"
           echo "synced fork snapshot to upstream $UPSTREAM_SHA"
 
       # 默认只镜像上游最新一个已发布 Release。镜像过程可恢复：先下载并计算校验值，
@@ -114,6 +124,7 @@ jobs:
           import hashlib
           import json
           import os
+          import re
           import shutil
           import subprocess
           import sys
@@ -126,6 +137,7 @@ jobs:
           MANIFEST_NAME = "fork-autosync-manifest.json"
           BATCH_SIZE = 8
           MIRROR_TITLE_SUFFIXES = ("（自动镜像备份）", "（镜像备份）")
+          DRAFT_TITLE_SUFFIX = "（仅草稿备份）"
 
 
           class CommandError(RuntimeError):
@@ -195,11 +207,14 @@ jobs:
                   raise CommandError(f"拒绝不安全的 Release 标签：{tag!r}")
 
 
-          def release_owned_by_mirror(release, upstream_repo, tag):
-              title = release.get("name") or ""
-              return title in {
-                  f"{upstream_repo} {tag}{suffix}" for suffix in MIRROR_TITLE_SUFFIXES
-              }
+          def require_owned_release(release, tag, keep_draft):
+              # 两种模式使用不同标记，避免更新工作流时误发布之前留存的草稿。
+              prefix = f"{UPSTREAM.split('/', 1)[1]} {tag}"
+              suffixes = (DRAFT_TITLE_SUFFIX,) if keep_draft else MIRROR_TITLE_SUFFIXES
+              if not release or release.get("name") not in {prefix + suffix for suffix in suffixes}:
+                  raise CommandError(f"镜像标题标记与当前模式不符，拒绝接管：{tag}")
+              if keep_draft and release.get("draft") is not True:
+                  raise CommandError(f"仅草稿模式拒绝接管已发布的 Release：{tag}")
 
 
           def find_release(repository, tag):
@@ -339,7 +354,8 @@ jobs:
               return problems
 
 
-          def create_draft(upstream_repo, tag, upstream_release, notes):
+          def create_draft(upstream_repo, tag, upstream_release, notes, keep_draft):
+              suffix = DRAFT_TITLE_SUFFIX if keep_draft else MIRROR_TITLE_SUFFIXES[0]
               args = [
                   "release",
                   "create",
@@ -349,7 +365,7 @@ jobs:
                   "--target",
                   os.environ["DEFAULT_BRANCH"],
                   "--title",
-                  f"{upstream_repo} {tag}（自动镜像备份）",
+                  f"{upstream_repo} {tag}{suffix}",
                   "--notes",
                   notes,
               ]
@@ -407,11 +423,91 @@ jobs:
               raise CommandError(f"增量上传重试后仍缺少附件：{names}；最后错误：{last_error}")
 
 
+          def build_manifest(upstream_release, verified_assets):
+              tag = upstream_release["tag_name"]
+              upstream_body = upstream_release.get("body") or ""
+              manifest = {
+                  "schema": 1,
+                  "generator": "github-fork-autosync",
+                  "generator_version": os.environ["AUTOSYNC_VERSION"],
+                  "source_repository": UPSTREAM,
+                  "upstream_release_id": upstream_release["id"],
+                  "tag": tag,
+                  "upstream_title": upstream_release.get("name") or "",
+                  "upstream_url": upstream_release.get("html_url") or "",
+                  "published_at": upstream_release.get("published_at"),
+                  "prerelease": bool(upstream_release.get("prerelease")),
+                  "upstream_body": upstream_body,
+                  "assets": verified_assets,
+              }
+              manifest_bytes = (
+                  json.dumps(manifest, ensure_ascii=False, indent=2, sort_keys=True) + "\n"
+              ).encode("utf-8")
+              expected = [
+                  *verified_assets,
+                  {
+                      "name": MANIFEST_NAME,
+                      "size": len(manifest_bytes),
+                      "sha256": "sha256:" + hashlib.sha256(manifest_bytes).hexdigest(),
+                  },
+              ]
+
+              return manifest_bytes, expected
+
+
+          def sync_channel(existing, upstream_release):
+              # 只有在实际附件和清单通过校验后才能修复发布状态。
+              desired = bool(upstream_release.get("prerelease"))
+              if existing.get("prerelease") is desired:
+                  return
+              if existing.get("draft"):
+                  raise CommandError("不能把尚未完成的草稿当作已发布版本")
+              result = gh_json(
+                  "api", "--method", "PATCH", f"repos/{TARGET}/releases/{existing['id']}",
+                  "-F", "prerelease=" + ("true" if desired else "false"),
+                  "-f", "make_latest=" + ("false" if desired else "true"),
+              )
+              if result.get("prerelease") is not desired or result.get("draft") is not False:
+                  raise CommandError("GitHub PATCH 响应未确认 prerelease 状态已同步到上游")
+              print(f"updated published mirror release metadata: {upstream_release['tag_name']}")
+
+
+          def already_verified(release, assets, keep_draft):
+              # 只有两端都能确认完整 SHA-256、文件集合、大小、状态及清单时才能免下载。
+              reported = []
+              for asset in sorted(assets, key=lambda item: item["name"]):
+                  digest = normalized_digest(asset.get("digest"))
+                  if asset.get("state") != "uploaded" or not re.fullmatch(r"sha256:[a-f0-9]{64}", digest):
+                      return False
+                  reported.append({"name": asset["name"], "size": int(asset["size"]), "sha256": digest})
+              tag = release["tag_name"]
+              existing = find_release(TARGET, tag)
+              if not existing:
+                  return False
+              require_owned_release(existing, tag, keep_draft)
+              if existing.get("draft") is not keep_draft:
+                  return False
+              _, expected = build_manifest(release, reported)
+              if any(a.get("state") != "uploaded" for a in existing.get("assets", [])):
+                  return False
+              if inspect_metadata(existing, expected, require_digest=True)["problems"]:
+                  return False
+              if not keep_draft:
+                  sync_channel(existing, release)
+              label = "draft mirror verified" if keep_draft else "already mirrored and verified"
+              print(f"{label}: {tag} (API SHA-256; no download)")
+              return True
+
+
           def main():
               with tempfile.TemporaryDirectory(prefix="fork-autosync-") as temp:
                   work = Path(temp)
 
                   # 1. 选取上游最新一个“已发布”Release；草稿不算。
+                  draft_setting = os.environ.get("KEEP_DRAFT")
+                  if draft_setting not in ("true", "false"):
+                      raise CommandError("KEEP_DRAFT 只能是 true 或 false")
+                  keep_draft = draft_setting == "true"
                   include_prereleases = os.environ.get("INCLUDE_PRERELEASES", "true").lower()
                   if include_prereleases not in ("true", "false"):
                       raise CommandError("INCLUDE_PRERELEASES 只能是 true 或 false")
@@ -419,19 +515,23 @@ jobs:
                   if not max_release_raw.isdigit():
                       raise CommandError("MAX_RELEASE_BYTES 必须是非负整数")
                   max_release_bytes = int(max_release_raw)
+                  candidates = []
                   if include_prereleases == "true":
                       candidates = gh_json("api", f"repos/{UPSTREAM}/releases?per_page=1")
-                  else:
+                  if include_prereleases == "false" or (candidates and candidates[0].get("draft")):
                       candidates = [
                           release
                           for release in paginated(f"repos/{UPSTREAM}/releases?per_page=100")
-                          if not release.get("draft") and not release.get("prerelease")
+                          if not release.get("draft")
+                          and (include_prereleases == "true" or not release.get("prerelease"))
                       ]
                   if not candidates:
                       scope = "published" if include_prereleases == "true" else "stable published"
                       print(f"upstream has no {scope} releases, skip mirroring")
                       return
                   upstream_release = gh_json("api", f"repos/{UPSTREAM}/releases/{candidates[0]['id']}")
+                  if upstream_release.get("draft") or (include_prereleases == "false" and upstream_release.get("prerelease")):
+                      raise CommandError("上游发布状态已变化，请重新运行")
                   tag = upstream_release["tag_name"]
                   validate_release_tag(tag)
                   upstream_assets = paginated(
@@ -467,6 +567,9 @@ jobs:
                           f"上游附件总量 {total_asset_bytes} 字节超过 MAX_RELEASE_BYTES={max_release_bytes} 上限"
                       )
 
+                  if already_verified(upstream_release, upstream_assets, keep_draft):
+                      return
+
                   # 2. 下载上游附件并计算 SHA-256。若上游提供了 digest，必须与本地计算结果一致。
                   stage = work / "upstream-assets"
                   stage.mkdir()
@@ -501,6 +604,8 @@ jobs:
                       if (
                           release_after_download.get("id") != upstream_release.get("id")
                           or release_after_download.get("tag_name") != tag
+                          or release_after_download.get("draft")
+                          or (include_prereleases == "false" and release_after_download.get("prerelease"))
                           or asset_snapshot(assets_after_download) != upstream_snapshot
                       ):
                           raise CommandError("上游 Release 在下载期间发生变化，请重新运行以获取一致快照")
@@ -528,34 +633,9 @@ jobs:
                       )
 
                   # 3. 生成内容确定的来源清单，重复运行不会因为它变化而反复上传。
-                  upstream_body = upstream_release.get("body") or ""
-                  manifest = {
-                      "schema": 1,
-                      "generator": "github-fork-autosync",
-                      "generator_version": os.environ["AUTOSYNC_VERSION"],
-                      "source_repository": UPSTREAM,
-                      "upstream_release_id": upstream_release["id"],
-                      "tag": tag,
-                      "upstream_title": upstream_release.get("name") or "",
-                      "upstream_url": upstream_release.get("html_url") or "",
-                      "published_at": upstream_release.get("published_at"),
-                      "prerelease": bool(upstream_release.get("prerelease")),
-                      "upstream_body": upstream_body,
-                      "assets": verified_assets,
-                  }
-                  manifest_bytes = (
-                      json.dumps(manifest, ensure_ascii=False, indent=2, sort_keys=True) + "\n"
-                  ).encode("utf-8")
+                  manifest_bytes, expected = build_manifest(upstream_release, verified_assets)
                   manifest_path = work / MANIFEST_NAME
                   manifest_path.write_bytes(manifest_bytes)
-                  expected = [
-                      *verified_assets,
-                      {
-                          "name": MANIFEST_NAME,
-                          "size": len(manifest_bytes),
-                          "sha256": "sha256:" + hashlib.sha256(manifest_bytes).hexdigest(),
-                      },
-                  ]
 
                   # 4. 先确认同名 Release 确实由本镜像器创建；已发布镜像只允许无损增量补齐。
                   stage_removed = False
@@ -565,10 +645,8 @@ jobs:
                   published_manifest_needs_upload = False
                   upstream_repo = UPSTREAM.split("/", 1)[1]
                   existing = find_release(TARGET, tag)
-                  if existing is not None and not release_owned_by_mirror(existing, upstream_repo, tag):
-                      raise CommandError(
-                          f"目标仓库已存在同 tag 的 Release，但缺少自动镜像标题标记；拒绝接管：{tag}"
-                      )
+                  if existing is not None:
+                      require_owned_release(existing, tag, keep_draft)
                   if existing and not existing.get("draft"):
                       published_mode = True
                       status = inspect_metadata(existing, expected, require_digest=False)
@@ -579,6 +657,7 @@ jobs:
                           stage_removed = True
                           problems = verify_downloaded(TARGET, tag, expected, work / "existing-check")
                           if not problems:
+                              sync_channel(existing, upstream_release)
                               print(f"already mirrored and verified: {tag}")
                               return
                           raise CommandError(
@@ -586,6 +665,7 @@ jobs:
                               + "；".join(problems)
                           )
                       if not problems:
+                          sync_channel(existing, upstream_release)
                           print(f"already mirrored and verified: {tag}")
                           return
                       print("现有已发布镜像需要检查：" + "；".join(problems))
@@ -638,7 +718,7 @@ jobs:
                           f"`{MANIFEST_NAME}`。此页由 Fork 自动同步，不是上游官方发布页。"
                       )
                       try:
-                          create_draft(upstream_repo, tag, upstream_release, notes)
+                          create_draft(upstream_repo, tag, upstream_release, notes, keep_draft)
                       except CommandError as create_error:
                           existing = wait_for_release(tag)
                           if existing is None:
@@ -658,8 +738,7 @@ jobs:
                                   "创建草稿后目标 Release 已不再是草稿；请重新运行，让已发布镜像走无损校验路径"
                               )
                           print(f"created draft mirror release: {tag}")
-                      if not release_owned_by_mirror(existing, upstream_repo, tag):
-                          raise CommandError(f"目标仓库同 tag 的 Release 缺少自动镜像标题标记：{tag}")
+                      require_owned_release(existing, tag, keep_draft)
 
                   if existing.get("draft"):
                       draft_status = inspect_metadata(existing, expected, require_digest=False)
@@ -730,7 +809,12 @@ jobs:
                       stage_removed = True
 
                   # 7. 上传后必须通过远端元数据核对，才允许草稿转为公开发布。
+                  release_id = existing["id"]
+                  was_draft = existing["draft"]
                   existing = find_release(TARGET, tag)
+                  require_owned_release(existing, tag, keep_draft)
+                  if existing["id"] != release_id or existing.get("draft") is not was_draft:
+                      raise CommandError("上传期间目标 Release 或发布状态已变化，请重新运行")
                   is_draft = bool(existing.get("draft"))
                   status = inspect_metadata(existing, expected, require_digest=is_draft)
                   if status["problems"]:
@@ -739,6 +823,9 @@ jobs:
                           "上传后校验失败" + suffix + "：" + "；".join(status["problems"])
                       )
 
+                  if keep_draft:
+                      print(f"draft mirror verified: {tag} ({len(verified_assets)} upstream assets + manifest)")
+                      return
                   if is_draft:
                       is_prerelease = bool(upstream_release.get("prerelease"))
                       gh(
@@ -746,9 +833,9 @@ jobs:
                           "--method",
                           "PATCH",
                           f"repos/{TARGET}/releases/{existing['id']}",
-                          "-f",
+                          "-F",
                           "draft=false",
-                          "-f",
+                          "-F",
                           "prerelease=" + ("true" if is_prerelease else "false"),
                           "-f",
                           "make_latest=" + ("false" if is_prerelease else "true"),
@@ -757,35 +844,18 @@ jobs:
 
                   # 8. 发布后再核对一次；若平台未返回 digest，则回读附件计算 SHA-256。
                   existing = find_release(TARGET, tag)
+                  require_owned_release(existing, tag, keep_draft)
+                  if existing["id"] != release_id:
+                      raise CommandError("发布后目标 Release ID 发生变化，请重新运行")
                   status = inspect_metadata(existing, expected, require_digest=False)
                   problems = status["problems"]
                   if existing.get("draft"):
                       problems.append("发布后 Release 仍处于草稿状态")
                   if not problems and status["unknown_digests"]:
                       problems = verify_downloaded(TARGET, tag, expected, work / "final-check")
-                  if not problems:
-                      is_prerelease = bool(upstream_release.get("prerelease"))
-                      if bool(existing.get("prerelease")) != is_prerelease:
-                          patch_output = gh(
-                              "api",
-                              "--method",
-                              "PATCH",
-                              f"repos/{TARGET}/releases/{existing['id']}",
-                              "-f",
-                              "prerelease=" + ("true" if is_prerelease else "false"),
-                              "-f",
-                              "make_latest=" + ("false" if is_prerelease else "true"),
-                          )
-                          try:
-                              patched_release = json.loads(patch_output)
-                          except json.JSONDecodeError:
-                              patched_release = {}
-                          if bool(patched_release.get("prerelease")) != is_prerelease:
-                              problems.append("GitHub PATCH 响应未确认 prerelease 状态已同步到上游")
-                          else:
-                              print(f"updated published mirror release metadata: {tag}")
                   if problems:
                       raise CommandError("最终校验失败：" + "；".join(problems))
+                  sync_channel(existing, upstream_release)
                   print(f"mirror verified: {tag} ({len(verified_assets)} upstream assets + manifest)")
 
 

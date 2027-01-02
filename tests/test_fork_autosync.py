@@ -25,8 +25,8 @@ class RenderTests(unittest.TestCase):
         self.assertIn('DEFAULT_BRANCH: "release/main"', rendered)
         self.assertIn('INCLUDE_PRERELEASES: "true"', rendered)
         self.assertIn("MAX_RELEASE_BYTES: 0", rendered)
-        self.assertIn("# github-fork-autosync-version: 2.4.0", rendered)
-        self.assertIn('AUTOSYNC_VERSION: "2.4.0"', rendered)
+        self.assertIn("# github-fork-autosync-version: 2.5.0", rendered)
+        self.assertIn('AUTOSYNC_VERSION: "2.5.0"', rendered)
         self.assertIn("# Upstream-URL: https://github.com/acme/widget", rendered)
         self.assertNotIn("__UPSTREAM_URL__", rendered)
         self.assertNotIn("<OWNER>/<REPO>", rendered)
@@ -37,10 +37,11 @@ class RenderTests(unittest.TestCase):
         self.assertEqual(
             fork_autosync.parse_workflow_settings(rendered),
             {
-                "version": "2.4.0",
+                "version": "2.5.0",
                 "upstream": "acme/widget",
                 "branch": "release/main",
                 "include_prereleases": "true",
+                "keep_draft": "false",
                 "max_release_bytes": "0",
                 "upstream_url": "https://github.com/acme/widget",
             },
@@ -62,11 +63,23 @@ class RenderTests(unittest.TestCase):
         with contextlib.redirect_stdout(output), self.assertRaises(SystemExit) as raised:
             fork_autosync.main(["--version"])
         self.assertEqual(raised.exception.code, 0)
-        self.assertIn("2.4.0", output.getvalue())
+        self.assertIn("2.5.0", output.getvalue())
 
     def test_render_quotes_yaml_special_branch_names(self) -> None:
-        rendered = fork_autosync.render_workflow("acme/widget", "!hotfix")
-        self.assertIn('DEFAULT_BRANCH: "!hotfix"', rendered)
+        for branch in ("!hotfix", "fix/issue#25", 'patch/a"b', "fix/isn't"):
+            with self.subTest(branch=branch):
+                rendered = fork_autosync.render_workflow("acme/widget", branch)
+                self.assertEqual(fork_autosync.parse_workflow_settings(rendered)["branch"], branch)
+
+    def test_keep_draft_can_be_combined_with_stable_only(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            output = Path(temp) / "sync.yml"
+            args = ["render", "--upstream", "acme/widget", "--stable-only", "--keep-draft",
+                    "--output", str(output)]
+            self.assertEqual(fork_autosync.main(args), 0)
+            config = fork_autosync.parse_workflow_settings(output.read_text(encoding="utf-8"))
+            self.assertEqual(config["include_prereleases"], "false")
+            self.assertEqual(config["keep_draft"], "true")
 
     def test_render_rejects_bad_upstream(self) -> None:
         for value in ("acme", "acme/", "/widget", "acme/../widget", "acme/wi dget"):
@@ -106,6 +119,7 @@ class InstallTests(unittest.TestCase):
                     "--branch",
                     "main",
                     "--skip-git-check",
+                    "--keep-draft",
                 ]
             )
             self.assertEqual(code, 0)
@@ -113,6 +127,7 @@ class InstallTests(unittest.TestCase):
             data = destination.read_bytes()
             self.assertNotIn(b"\r\n", data)
             self.assertIn(b'UPSTREAM: "acme/widget"', data)
+            self.assertIn(b'KEEP_DRAFT: "true"', data)
 
     def test_install_requires_force_for_different_file(self) -> None:
         with tempfile.TemporaryDirectory() as temp:

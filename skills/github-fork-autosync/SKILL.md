@@ -1,9 +1,9 @@
 ---
 name: github-fork-autosync
-description: 把公开 GitHub 上游仓库 Fork 到请求者账号，安装每日源码快照同步与可恢复、可校验的最新 Release 镜像；适用于“把我的 Fork 配成自动跟随上游”“备份最新安装包并验证附件”等请求。
+description: 把公开 GitHub 上游仓库 Fork 到请求者账号，安装每日源码快照同步与可恢复、可校验的最新 Release 镜像；适用于“把我的 Fork 配成自动跟随上游”“备份最新安装包并验证附件”“只备份不公开发布”等请求。
 ---
 
-# GitHub Fork 自动同步 v2.4.0
+# GitHub Fork 自动同步 v2.5.0
 
 目标：让请求者账号下有一个能独立使用、每日跟随上游默认分支、并备份上游最新已发布 Release 的 Fork。
 
@@ -57,15 +57,18 @@ description: 把公开 GitHub 上游仓库 Fork 到请求者账号，安装每�
 python scripts/fork_autosync.py install --repo <本地 Fork 目录> --upstream <上游 owner/repo> --branch <分支>
 ```
 
-脚本只写本地文件，不自动 commit 或 push。`install` 默认确认目标是 Git 仓库并打印当前分支，纯文件目录可显式加 `--skip-git-check`。它会按 Git 规则校验分支名，拒绝以 `-` 开头、非法引用以及包含 `${{`/`}}` 的 Actions 表达式注入，并用合法的 YAML 双引号字符串写入四个配置值；生成文件头部还会记录完整 `Upstream-URL` 与 `github-fork-autosync-version`。默认镜像最新已发布 Release（含 prerelease）；传入 `--stable-only` 时写入 `INCLUDE_PRERELEASES: "false"`，只选择最新稳定版；`--max-release-bytes` 可设置附件总量上限。现有 workflow 内容不同且未传 `--force` 时它会拒绝覆盖。
+脚本只写本地文件，不自动 commit 或 push。`install` 默认确认目标是 Git 仓库并打印当前分支，纯文件目录可显式加 `--skip-git-check`。它会按 Git 规则校验分支名，拒绝以 `-` 开头、非法引用以及包含 `${{`/`}}` 的 Actions 表达式注入，并用 YAML 双引号写入字符串配置；生成文件头部还会记录完整 `Upstream-URL` 与 `github-fork-autosync-version`。默认镜像最新已发布 Release（含 prerelease）；传入 `--stable-only` 时写入 `INCLUDE_PRERELEASES: "false"`，只选择最新稳定版；`--max-release-bytes` 可设置附件总量上限。现有 workflow 内容不同且未传 `--force` 时它会拒绝覆盖。
 
-也可以 `render --upstream ... --branch ...` 输出到标准输出。纯浏览器用户手动复制模板到 `.github/workflows/sync-upstream.yml`。模板只有四个配置值：
+若目标是保留未公开的备份，使用 `install/render --keep-draft`。先确认允许保存附件；草稿存在 GitHub 上，有推送权限的用户可以访问。仅草稿模式和默认发布模式使用独立标题，不能相互接管。升级已有配置时保留原模式。
+
+也可以 `render --upstream ... --branch ...` 输出到标准输出。纯浏览器用户手动复制模板到 `.github/workflows/sync-upstream.yml`。替换四个占位值，按需修改已有的 KEEP_DRAFT：
 
 ```yaml
 UPSTREAM: "owner/repo"
 DEFAULT_BRANCH: "main"
 INCLUDE_PRERELEASES: "true"  # false：只镜像最新稳定版，跳过 prerelease
 MAX_RELEASE_BYTES: 0         # 0 不限制；否则附件总量超过上限时下载前失败
+KEEP_DRAFT: "false"          # true：校验成功后保留草稿，不公开发布
 ```
 
 必须是上游 owner/repo，不能填请求者自己；工作流运行时还会用 `GITHUB_REPOSITORY` 做强校验并拒绝自指。工作流文件必须在 Fork 默认分支上才会被注册。
@@ -91,11 +94,11 @@ MAX_RELEASE_BYTES: 0         # 0 不限制；否则附件总量超过上限时�
 
 同步步骤：
 
-1. `git fetch --depth=1 upstream <DEFAULT_BRANCH>`；
+1. `git fetch --no-tags --depth=1 upstream "refs/heads/$DEFAULT_BRANCH"`；
 2. 保存 Fork 旧 `HEAD` 与上游 `FETCH_HEAD`；
-3. `git read-tree -u --reset FETCH_HEAD`，让工作区和索引成为上游快照；
-4. 删除后从 Fork 旧 `HEAD` 恢复整个 `.github/workflows`；
-5. `git add -A`；无 staged diff 时输出 `already up to date with upstream <完整 SHA>` 并结束当前 step；
+3. 用 `git read-tree` 只把上游快照写入索引，不暂存运行器生成的本地文件；
+4. 工作流不同时从 Fork 旧 `HEAD` 恢复到索引，并验证整个 `.github/workflows` 没有暂存差异；失败立即停止；
+5. 无暂存变化时输出 `already up to date with upstream <完整 SHA>` 并结束当前 step；
 6. 有变化时创建 `chore(sync): align with upstream <短 SHA>`，提交正文含 `Upstream-Repository` 与完整 `Upstream-Commit`，再普通 fast-forward push。
 
 必须主动告知的后果：
@@ -112,16 +115,16 @@ MAX_RELEASE_BYTES: 0         # 0 不限制；否则附件总量超过上限时�
 模板用内嵌 Python 3 与 runner 预装的 `gh` 完成事务式镜像：
 
 1. 查询上游符合策略的最新一个**已发布** Release；草稿不算。`INCLUDE_PRERELEASES: "true"` 时包含 prerelease；为 `"false"` 时按 GitHub 列表顺序选择最新的非 prerelease 稳定版。没有候选时输出跳过信息，不自行打包。
-2. 取该 Release 全部分页附件，先校验附件名非空、无路径分隔符、无重复且不与生成清单冲突，并核算附件总大小。若 `MAX_RELEASE_BYTES > 0`，超过上限时在下载前失败；下载前还要求 runner 可用空间大于“附件总量 + 256 MiB”。随后用 `gh release download` 下载并核对本地文件集合与 API 列表一致。
+2. 取该 Release 全部分页附件，先校验附件名非空、无路径分隔符、无重复且不与生成清单冲突，并核算附件总大小。若 `MAX_RELEASE_BYTES > 0`，超过上限时在下载前失败；若两端所有附件的名称、大小、已上传状态、SHA-256 及预期清单摘要均一致，可跳过下载并按模式验收，已发布版仍检查预发布标记。需要下载时要求 runner 可用空间大于“附件总量 + 256 MiB”。随后用 `gh release download` 下载并核对本地文件集合与 API 列表一致。
 3. 逐项核对文件存在、大小和本地 SHA-256；若上游 API 有 `digest`，必须与本地一致。
 4. 下载后重新读取同一 Release ID 与附件列表，比较 Release ID、tag 以及附件 ID、name、size、state、digest 快照；任一变化都放弃本次运行，避免拼接不同时间点的元数据与文件。
 5. 生成确定性的 `fork-autosync-manifest.json`，包含生成器名与版本、来源仓库、Release ID、标签、标题、URL、发布时间、预发布标志、上游说明、各附件大小和 SHA-256。不得加入当前时间戳，否则每次运行都会改变 digest。
-6. 目标无同名 Release 时先创建草稿；创建命令报错但服务端可能已经成功时，按 tag 回查。等待草稿可见时只读取最近一页 `releases?per_page=100`，按 2、4、8 秒递增间隔最多重查 6 次，不再分页读取全部历史。GitHub 的 `/releases/tags/{tag}` 不返回草稿，不要用它替代该等待；等待期间的临时网络错误或 5xx 会继续利用剩余重试窗口。只有回查仍是草稿才继续；若已被并发发布则停止并要求重跑，让已发布镜像走无损校验路径。已有同 tag Release 的标题必须严格匹配“上游仓库名 + tag +（自动镜像备份）”，或旧版“上游仓库名 + tag +（镜像备份）”，否则拒绝接管。
+6. 目标无同名 Release 时先创建草稿；创建命令报错但服务端可能已经成功时，按 tag 回查。等待草稿可见时只读取最近一页 `releases?per_page=100`，按 2、4、8 秒递增间隔最多重查 6 次，不再分页读取全部历史。GitHub 的 `/releases/tags/{tag}` 不返回草稿，不要用它替代该等待；等待期间的临时网络错误或 5xx 会继续利用剩余重试窗口。只有回查仍是草稿才继续；若已被并发发布则停止并要求重跑，让已发布镜像走无损校验路径。默认发布模式下，已有同 tag Release 的标题必须严格匹配“上游仓库名 + tag +（自动镜像备份）”，或旧版“上游仓库名 + tag +（镜像备份）”。仅草稿模式只认“上游仓库名 + tag +（仅草稿备份）”且未发布的草稿。其他情况拒绝接管。
 7. 新草稿或遗留草稿每批最多 8 个文件，使用 `--clobber` 和有限次重试保持幂等。附件名直接采用 GitHub API 返回的规范化名称；`gh` 用参数数组调用，不拼 shell。GitHub 会把空格规范化为点，不要承诺保留本地原始空格文件名。
 8. 上传后用远端附件元数据核对名称、大小和上传状态。草稿缺少可核对 API digest 时不得发布，保留草稿等下次重试；已发布镜像允许保留缺少 API digest 的旧附件，改由最终回读计算 SHA-256。
 9. 已发布镜像只对缺失的上游附件做无 `--clobber` 增量上传。一次上传报错后重新读取远端，只把仍标记为缺失的文件加入下一次重试；已经成功的附件不再重复提交，发现同名但状态或摘要异常的附件则停止。
 10. `fork-autosync-manifest.json` 是生成的元数据文件，与上游附件分开处理。上游标题、说明或预发布标记变化导致清单过期时，可以只用 `--clobber` 刷新这份清单。已发布上游附件默认不走该覆盖路径；只有 workflow_dispatch 输入精确等于 `REPLACE_PUBLISHED_ASSETS` 时才允许覆盖变化/缺失的预期附件，额外附件仍拒绝。
-11. 全部通过才用 GitHub API 把草稿发布；稳定版标为 latest，预发布版保持 prerelease。上传完成后先删除上游暂存目录，再按需回读，避免同时保留两倍大附件。
+11. 仅草稿模式在校验通过后输出 `draft mirror verified`，不发布。默认模式全部通过才用 GitHub API 把草稿发布；稳定版标为 latest，预发布版保持 prerelease。上传完成后先删除上游暂存目录，再按需回读，避免同时保留两倍大附件。
 12. 发布后再次核对；若平台没返回 digest，则下载镜像附件重新计算 SHA-256。若已发布目标的 prerelease 状态与上游不同，在附件校验通过后 PATCH `prerelease` 与 `make_latest`，直接验证 PATCH 响应中的状态，不再立即依赖可能滞后的列表读取。
 
 已有完整发布镜像输出 `already mirrored and verified: <tag>`。新发布或修复后输出 `published verified mirror release: <tag>` / `mirror verified: <tag>`。
@@ -142,7 +145,7 @@ MAX_RELEASE_BYTES: 0         # 0 不限制；否则附件总量超过上限时�
 - 配置：日志出现 `Validate configuration` 通过。
 - 源码：出现 `already up to date with upstream <完整 SHA>` 或 `synced fork snapshot to upstream <完整 SHA>`；必要时用 commits API 核对同步提交与完整 upstream SHA trailers。
 - 权限：push 没有 403/422，或明确识别为分支规则/组织限制。
-- Release：核对 `already mirrored and verified`、`published verified mirror release`、`mirror verified` 之一；失败时任务必须是红色，并保留草稿或明确报错。
+- Release：核对 `already mirrored and verified`、`published verified mirror release`、`mirror verified` 之一，或在仅草稿模式核对 `draft mirror verified` 和 `draft: true`。上游没有符合条件的版本时确认跳过日志；失败时任务必须是红色，并保留草稿或明确报错。
 - 清单：从目标 Release 下载 `fork-autosync-manifest.json`，逐项核对上游附件的名称、大小、`sha256`；目标若还有额外附件，应只有这份清单。
 - 若目标是严格匹配旧版镜像标题且只缺附件的 Release，首次升级运行会用无 `--clobber` 的增量上传补齐缺失的上游附件，并按需刷新生成清单；若缺少 API digest，最终回读验证。出现上游附件内容不符或额外附件错误时，交给用户决定如何处理，不静默删除或覆盖。
 
@@ -179,7 +182,7 @@ python scripts/fork_autosync.py scan-legacy-titles --repo owner/repo
 
 本技能自身代码采用仓库根目录 `LICENSE` 的 **非商业使用许可 1.0**。它是 source-available，不是 OSI 开源许可；再分发需保留 LICENSE 与版权声明，商业使用需另行书面许可。
 
-Fork 来的第三方源码和二进制继续遵循各自上游许可证。不要擅自改上游 LICENSE，也不要在未确认再分发权的情况下把受限二进制复制到自己的 Release。用户自己原创仓库若明确要求相同非商业策略，直接复用根目录 LICENSE；不再引用已删除的旧模板路径。
+Fork 来的第三方源码和二进制继续遵循各自上游许可证。不要擅自改上游 LICENSE，也不要在未确认再分发权的情况下公开分发受限二进制。若连备份都不允许，不要复制附件。用户自己原创仓库若明确要求相同非商业策略，直接复用根目录 LICENSE；不再引用已删除的旧模板路径。
 
 ## 11. 向用户汇报
 

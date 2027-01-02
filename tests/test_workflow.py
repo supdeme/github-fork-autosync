@@ -7,6 +7,7 @@ import json
 import os
 import subprocess
 import tempfile
+import textwrap
 import types
 import unittest
 from pathlib import Path
@@ -48,7 +49,7 @@ def load_mirror_module() -> types.ModuleType:
             "DEFAULT_BRANCH": "main",
             "INCLUDE_PRERELEASES": "true",
             "MAX_RELEASE_BYTES": "0",
-            "AUTOSYNC_VERSION": "2.4.0",
+            "AUTOSYNC_VERSION": "2.5.0",
         },
         clear=False,
     ):
@@ -94,6 +95,47 @@ class WorkflowStructureTests(unittest.TestCase):
         self.assertNotIn("actions/checkout@v7", validate)
         self.assertIn("actionlint/cmd/actionlint@v1.7.12", validate)
         self.assertIn("scripts/fork_autosync.py render", validate)
+
+
+class SnapshotTests(unittest.TestCase):
+    def test_snapshot_replaces_only_source_and_second_run_is_a_noop(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            def git(repo, *args):
+                return subprocess.check_output(["git", "-C", str(repo), *args], text=True).strip()
+
+            upstream, fork = root / "upstream", root / "fork"
+            upstream.mkdir()
+            git(upstream, "init", "-q", "-b", "main")
+            (upstream / "gone").write_text("old")
+            git(upstream, "add", ".")
+            git(upstream, "-c", "user.name=test", "-c", "user.email=test@example.org", "commit", "-qm", "base")
+            git(root, "clone", "-q", str(upstream), str(fork))
+            for repo, name in [(upstream, "vendor.yml"), (fork, "sync-upstream.yml")]:
+                folder = repo / ".github/workflows"
+                folder.mkdir(parents=True)
+                (folder / name).write_text(name)
+                if repo == upstream:
+                    (repo / "gone").unlink()
+                    (repo / "new").write_text("new")
+                git(repo, "add", "-A")
+                git(repo, "-c", "user.name=test", "-c", "user.email=test@example.org", "commit", "-qm", name)
+            (fork / "runner.tmp").write_text("not part of upstream")
+            git(root, "clone", "-q", "--bare", str(fork), str(root / "target.git"))
+            git(fork, "remote", "set-url", "origin", str(root / "target.git"))
+            git(fork, "config", f"url.{upstream.as_uri()}.insteadOf", "https://github.com/upstream/demo.git")
+            step = workflow_text().split("- name: Align repo with upstream", 1)[1]
+            script = textwrap.dedent(step.split("run: |\n", 1)[1].split("\n      #", 1)[0])
+            for result in ["synced fork snapshot", "already up to date"]:
+                out = subprocess.run(
+                    ["bash", "-c", script], cwd=fork, text=True, capture_output=True,
+                    env={**os.environ, "DEFAULT_BRANCH": "main", "UPSTREAM": "upstream/demo", "GIT_ALLOW_PROTOCOL": "file"},
+                )
+                self.assertEqual(out.returncode, 0, out.stderr)
+                self.assertIn(result, out.stdout)
+                self.assertEqual(git(root / "target.git", "ls-tree", "-r", "--name-only", "main").splitlines(),
+                                 [".github/workflows/sync-upstream.yml", "new"])
+                git(fork, "remote", "remove", "upstream")
 
 
 class AuditTests(unittest.TestCase):
@@ -206,7 +248,7 @@ class FakeGitHub:
             if endpoint == "repos/upstream/demo/releases/101/assets?per_page=100":
                 return self.ok(json.dumps([self.upstream_assets]))
         if rest[:2] == ("api", "repos/upstream/demo/releases?per_page=1"):
-            return self.ok(json.dumps([self.upstream_release]))
+            return self.ok(json.dumps(self.upstream_releases[:1]))
         if rest[:2] == ("api", "repos/upstream/demo/releases/101"):
             return self.ok(json.dumps(self.upstream_release))
         if rest[:2] == ("api", "repos/me/demo/releases?per_page=100"):
@@ -302,8 +344,9 @@ class FakeGitHub:
         if rest[:1] == ("api",) and "--method" in rest and rest[rest.index("--method") + 1] == "PATCH":
             release_id = int(rest[rest.index("PATCH") + 1].rsplit("/", 1)[1])
             release = next(item for item in self.releases if item["id"] == release_id)
-            release["draft"] = not any(value == "draft=false" for value in rest)
             for value in rest:
+                if value.startswith("draft="):
+                    release["draft"] = value.endswith("=true")
                 if value.startswith("prerelease="):
                     release["prerelease"] = value.endswith("=true")
             return self.ok(json.dumps(release))
@@ -315,10 +358,11 @@ class ReleaseFlowTests(unittest.TestCase):
     def setUp(self) -> None:
         self.module = load_mirror_module()
         self.environment = {
+            "KEEP_DRAFT": "false",
             "UPSTREAM": "upstream/demo",
             "TARGET_REPOSITORY": "me/demo",
             "DEFAULT_BRANCH": "main",
-            "AUTOSYNC_VERSION": "2.4.0",
+            "AUTOSYNC_VERSION": "2.5.0",
         }
 
     def invoke(self, fake: FakeGitHub) -> tuple[int, str, str]:
@@ -349,17 +393,78 @@ class ReleaseFlowTests(unittest.TestCase):
         manifest = json.loads(fake.target_files[("v1.2.3", "fork-autosync-manifest.json")])
         self.assertEqual(manifest["source_repository"], "upstream/demo")
         self.assertEqual(manifest["generator"], "github-fork-autosync")
-        self.assertEqual(manifest["generator_version"], "2.4.0")
+        self.assertEqual(manifest["generator_version"], "2.5.0")
         self.assertEqual(manifest["upstream_release_id"], 101)
         self.assertEqual(len(manifest["assets"]), 2)
         self.assertIn("mirror verified", stdout)
         self.assertTrue(fake.uploads[0]["clobber"])
 
         before = fake.upload_calls
+        fake.calls.clear()
         code, stdout, stderr = self.invoke(fake)
         self.assertEqual(code, 0, stderr)
         self.assertEqual(fake.upload_calls, before)
+        self.assertFalse(any(call[1:3] == ("release", "download") for call in fake.calls))
         self.assertIn("already mirrored and verified", stdout)
+
+    def test_keep_draft_verifies_once_and_cannot_accidentally_publish_on_rerender(self) -> None:
+        fake = FakeGitHub()
+        self.environment["KEEP_DRAFT"] = "true"
+        code, stdout, stderr = self.invoke(fake)
+        self.assertEqual(code, 0, stderr)
+        self.assertIn("draft mirror verified", stdout)
+        self.assertTrue(fake.releases[0]["draft"])
+        self.assertEqual(len(fake.releases[0]["assets"]), 3)
+        fake.calls.clear()
+        self.assertEqual(self.invoke(fake)[0], 0)
+        self.assertFalse(any(call[1] == "release" or "PATCH" in call for call in fake.calls))
+        self.environment["KEEP_DRAFT"] = "false"
+        self.assertEqual(self.invoke(fake)[0], 1)
+        self.assertTrue(fake.releases[0]["draft"])
+        self.assertEqual(fake.upload_calls, 1)
+
+    def test_keep_draft_refuses_already_published_release(self) -> None:
+        fake = FakeGitHub()
+        self.assertEqual(self.invoke(fake)[0], 0)
+        self.environment["KEEP_DRAFT"] = "true"
+        fake.calls.clear()
+        code, _, stderr = self.invoke(fake)
+        self.assertEqual(code, 1)
+        self.assertIn("拒绝接管", stderr)
+        self.assertFalse(any(call[1] == "release" or "PATCH" in call for call in fake.calls))
+
+    def test_invalid_keep_draft_never_means_publish(self) -> None:
+        fake = FakeGitHub()
+        self.environment["KEEP_DRAFT"] = "typo"
+        self.assertEqual(self.invoke(fake)[0], 1)
+        self.assertEqual(fake.calls, [])
+
+    def test_authenticated_listing_skips_newer_upstream_draft(self) -> None:
+        fake = FakeGitHub()
+        fake.upstream_releases.insert(0, dict(fake.upstream_release, id=999, draft=True))
+        code, _, stderr = self.invoke(fake)
+        self.assertEqual(code, 0, stderr)
+        self.assertFalse(any("repos/upstream/demo/releases/999" in c for c in fake.calls))
+        self.assertEqual(fake.releases[0]["tag_name"], "v1.2.3")
+
+    def test_missing_source_digest_requires_download_even_on_repeat(self) -> None:
+        fake = FakeGitHub()
+        self.assertEqual(self.invoke(fake)[0], 0)
+        fake.calls.clear()
+        fake.upstream_assets[0]["digest"] = None
+        code, _, stderr = self.invoke(fake)
+        self.assertEqual(code, 0, stderr)
+        self.assertTrue(any(call[1:3] == ("release", "download") for call in fake.calls))
+        self.assertEqual(fake.upload_calls, 1)
+
+    def test_channel_only_drift_is_fixed_with_unchanged_manifest(self) -> None:
+        fake = FakeGitHub()
+        self.assertEqual(self.invoke(fake)[0], 0)
+        fake.releases[0]["prerelease"] = True
+        code, _, stderr = self.invoke(fake)
+        self.assertEqual(code, 0, stderr)
+        self.assertFalse(fake.releases[0]["prerelease"])
+        self.assertEqual(fake.upload_calls, 1)
 
     def test_upload_failure_keeps_release_as_draft(self) -> None:
         fake = FakeGitHub(fail_upload=True)

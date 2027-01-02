@@ -1,8 +1,17 @@
-# GitHub Fork 自动同步器 v2.5.0
+# GitHub Fork 自动同步器 v2.6.0
 
 把别人的 GitHub 仓库复制到自己账号下，每天跟随上游默认分支，并把上游最新一个已发布 Release 的附件原样备份到自己仓库。
 
 它保存的是一个**可持续使用的源码快照和最新版安装包**，适合担心原作者删库、改私有或关闭下载的场景。
+
+## 作为 Skill 使用
+
+把 [skills/github-fork-autosync](skills/github-fork-autosync) 整个目录复制到个人或项目的 `.agents/skills/` 中。目录内已包含脚本、模板、排错手册和许可文件，不需要再复制仓库外层的脚本。重新打开会话后可以这样说：
+
+- `$github-fork-autosync 把 owner/repo Fork 到我的账号，每天跟踪默认分支，安装包只备份成草稿，运行一次并核对清单。`
+- `$github-fork-autosync 检查我的 Fork 同步配置和版本，只列出有问题的仓库，不改任何文件。`
+
+若使用命令行，以下命令既可以在仓库根目录运行，也可在独立的技能目录运行。
 
 ## 它实际覆盖什么
 
@@ -19,7 +28,7 @@
 
 1. 在 Git 暂存区组装上游快照，核对 Fork 的工作流目录与同步前完全一致。校验失败就停止，不提交运行器里的临时文件。
 2. 除 `.github/workflows/` 外，非 workflow 文件以**上游版本为准**：上游改了会覆盖，上游删了也会删除。
-3. 检查上游最新已发布 Release。两端附件的名称、大小、状态、SHA-256 和来源清单都吻合时，跳过下载。首次备份或无法确认时，下载上游附件并计算 SHA-256，核对上游提供的摘要。
+3. 检查上游最新已发布 Release。两端所有原始附件的名称、大小、状态和 SHA-256 都吻合时，跳过下载；仅版本号或说明变化时只更新清单。首次备份或无法确认时，下载上游附件并计算 SHA-256，核对上游提供的摘要。
 4. 新镜像先创建为**草稿**，分批上传附件和来源清单，再从 GitHub API 核对文件名、大小、状态和 digest。
 5. 默认校验通过后发布；启用 `--keep-draft` 时只保留已校验的草稿。中途失败时保留草稿，下一次运行可继续补齐。
 6. 上传数量没有硬编码，附件名直接采用 GitHub API 的规范化结果；调用 `gh` 时使用参数数组，不拼接 shell 命令。GitHub 上传时会把空格替换成点，镜像不依赖本地原始文件名。
@@ -50,6 +59,15 @@ python scripts/fork_autosync.py install `
 ```
 
 脚本会把模板写入目标仓库的 `.github/workflows/sync-upstream.yml`。已有同名文件且内容不同时不会擅自覆盖，确认后加 `--force`。
+
+**升级已有工作流**时，使用 `install --force` 或 `render --output <已有文件>`。未指定的分支、版本筛选、附件总量上限和草稿模式会沿用旧配置。手写的步骤、定时和其他改动不会合并，提交前请检查差异。直接用 `>` 重定向到旧文件会先把它清空，无法继承设置。
+
+```sh
+python scripts/fork_autosync.py install --repo ../my-fork --upstream owner/repo --force
+git -C ../my-fork diff -- .github/workflows/sync-upstream.yml
+```
+
+要主动改变策略，请使用 `--keep-draft` / `--publish`、`--stable-only` / `--include-prereleases`、`--max-release-bytes 0`（取消上限）或 `--branch <分支>`。切换发布模式不会自动转换已有的同名版本。
 
 默认会镜像最新一个已发布 Release，包括 prerelease。若只想跟随最新稳定版，在 `install` 或 `render` 后加 `--stable-only`。
 
@@ -92,8 +110,8 @@ KEEP_DRAFT: "false"             # true 时仅存为草稿，不公开发布
 同时把两处 `__VERSION__` 替换为当前 skill 版本（文件头与 `AUTOSYNC_VERSION`）：
 
 ```yaml
-# github-fork-autosync-version: 2.5.0
-AUTOSYNC_VERSION: "2.5.0"
+# github-fork-autosync-version: 2.6.0
+AUTOSYNC_VERSION: "2.6.0"
 ```
 
 不要填自己的用户名作为 `UPSTREAM`，否则会同步自己。文件名必须是 `.yml` 或 `.yaml`；GitHub Actions 只识别默认分支上的工作流配置。
@@ -148,7 +166,7 @@ GitHub 还会在部分公共 Fork 上自动禁用整个 Actions，并在页面�
 
 规则如下：
 
-- 新镜像和失败遗留的草稿可以使用 `--clobber` 安全重试，因为草稿尚未对外发布。
+- 草稿按文件续传。每批上传及重试前重新检查草稿状态，只传缺失或未通过校验的文件。若草稿已经发布、被替换或出现额外附件，停止上传。单个文件中断后仍需整文件重传。
 - 已发布镜像只增补缺失的上游附件，上传时不带 `--clobber`；每次失败后重新读取远端，只重试仍缺失的附件，不会重复提交已经成功的文件。
 - `fork-autosync-manifest.json` 是工具生成的来源清单，和上游二进制分开处理。上游只修改标题、发布说明或预发布标记时，只刷新这份清单；清单的上传可以使用 `--clobber`，但绝不会借此覆盖任何上游附件。
 - 已发布镜像在附件最终校验通过后会同步上游的 `prerelease` / `make_latest` 状态；manifest 与实际 Release 标记不再出现不一致。
@@ -185,16 +203,18 @@ python scripts/fork_autosync.py scan-legacy-titles --repo supdeme/example
 
 该命令只读，输出 `current`、`migratable`、`blocked` 及原因；支持 `--json`。
 
-## 版本检查与批量升级
+## 版本和配置检查
 
 每个生成的工作流头部都有 `# github-fork-autosync-version: <版本>`。CLI 版本与工作流版本使用同一常量：
 
 ```powershell
 python scripts/fork_autosync.py --version
-python scripts/fork_autosync.py check-updates --owner supdeme
+python scripts/fork_autosync.py check-updates --owner supdeme --verify-config
 ```
 
-`check-updates` 会枚举该账号的 Fork，读取默认分支中的同步工作流，报告 `current`、`outdated`、`newer_than_cli`、`missing`、`legacy`、`config_drift` 或 `query_error`；非 current/newer 时退出码为 1。`--only-with-workflow` 忽略未配置同步的 Fork，`--ignore a,b` 可排除仓库，`--verify-config` 会额外比较 parent、Upstream-URL、分支及配置格式，支持 `--json`。
+`check-updates` 是只读命令，报告 `current`、`outdated`、`newer_than_cli`、`missing`、`legacy`、`config_drift` 或 `query_error`。只要有仓库不属于 `current` 或 `newer_than_cli`，就返回退出码 1。`--only-with-workflow` 忽略未配置同步的 Fork，`--ignore a,b` 可排除仓库，`--json` 适合脚本读取。
+
+`--verify-config` 额外比较 parent、上游地址、默认分支、配置格式和文件头与运行版本。上游资料不可用时返回 `query_error`；已是当前版本或更高版本但配置不一致时返回 `config_drift`。这项检查不代表定时任务实际运行成功，运行结果仍需看 Actions。
 
 只读统计已镜像版本的累计占用：
 
@@ -244,6 +264,8 @@ python scripts/fork_autosync.py inventory --repo supdeme/example
 - 使用临时 Git 仓库验证上游文件新增与删除、工作流保留、未跟踪文件排除和重复运行；
 - 仅草稿备份、跨模式拒绝接管、完整镜像免下载和预发布标记纠正；
 - 安装时不破坏不同内容的已有文件，显式 `--force` 才覆盖；
+- 单独复制技能目录后运行、跨版本继承配置、无法识别配置时保留原文件；
+- 草稿上传中断、重试前被发布、清单单独更新和错误日志隐藏临时下载链接；
 - 内嵌 Python 的语法、并发、超时和工作流配置；
 - 附件缺失、大小错误、digest 错误、额外附件与自校验；
 - 新 Release 草稿 → 上传 → 校验 → 发布 → 二次运行幂等；

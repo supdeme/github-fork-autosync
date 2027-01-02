@@ -1,9 +1,13 @@
 from __future__ import annotations
 
+import base64
 import contextlib
 import importlib.util
 import io
+import json
+import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -11,7 +15,8 @@ from unittest import mock
 
 
 ROOT = Path(__file__).resolve().parents[1]
-MODULE_PATH = ROOT / "scripts" / "fork_autosync.py"
+SKILL = ROOT / "skills" / "github-fork-autosync"
+MODULE_PATH = SKILL / "scripts" / "fork_autosync.py"
 SPEC = importlib.util.spec_from_file_location("fork_autosync", MODULE_PATH)
 assert SPEC and SPEC.loader
 fork_autosync = importlib.util.module_from_spec(SPEC)
@@ -25,8 +30,8 @@ class RenderTests(unittest.TestCase):
         self.assertIn('DEFAULT_BRANCH: "release/main"', rendered)
         self.assertIn('INCLUDE_PRERELEASES: "true"', rendered)
         self.assertIn("MAX_RELEASE_BYTES: 0", rendered)
-        self.assertIn("# github-fork-autosync-version: 2.5.0", rendered)
-        self.assertIn('AUTOSYNC_VERSION: "2.5.0"', rendered)
+        self.assertIn(f"# github-fork-autosync-version: {fork_autosync.SKILL_VERSION}", rendered)
+        self.assertIn(f'AUTOSYNC_VERSION: "{fork_autosync.SKILL_VERSION}"', rendered)
         self.assertIn("# Upstream-URL: https://github.com/acme/widget", rendered)
         self.assertNotIn("__UPSTREAM_URL__", rendered)
         self.assertNotIn("<OWNER>/<REPO>", rendered)
@@ -37,7 +42,8 @@ class RenderTests(unittest.TestCase):
         self.assertEqual(
             fork_autosync.parse_workflow_settings(rendered),
             {
-                "version": "2.5.0",
+                "version": fork_autosync.SKILL_VERSION,
+                "runtime_version": fork_autosync.SKILL_VERSION,
                 "upstream": "acme/widget",
                 "branch": "release/main",
                 "include_prereleases": "true",
@@ -63,7 +69,7 @@ class RenderTests(unittest.TestCase):
         with contextlib.redirect_stdout(output), self.assertRaises(SystemExit) as raised:
             fork_autosync.main(["--version"])
         self.assertEqual(raised.exception.code, 0)
-        self.assertIn("2.5.0", output.getvalue())
+        self.assertIn(fork_autosync.SKILL_VERSION, output.getvalue())
 
     def test_render_quotes_yaml_special_branch_names(self) -> None:
         for branch in ("!hotfix", "fix/issue#25", 'patch/a"b', "fix/isn't"):
@@ -106,6 +112,64 @@ class RenderTests(unittest.TestCase):
 
 
 class InstallTests(unittest.TestCase):
+    def test_standalone_skill_and_repository_cli_render_the_same_workflow(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            folder = shutil.copytree(SKILL, Path(temp) / "installed")
+            args = ["render", "--upstream", "acme/widget", "--keep-draft"]
+            def render(base):
+                return subprocess.check_output(
+                    [sys.executable, "-I", str(base / "scripts/fork_autosync.py"), *args], cwd=temp
+                )
+            self.assertEqual(render(folder), render(ROOT))
+            self.assertEqual((folder / "LICENSE").read_text(encoding="utf-8"), (ROOT / "LICENSE").read_text(encoding="utf-8"))
+
+    def test_upgrading_pre_draft_template_keeps_existing_stable_policy(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            file = Path(temp) / fork_autosync.WORKFLOW_RELATIVE_PATH
+            file.parent.mkdir(parents=True)
+            file.write_text(
+                '# github-fork-autosync-version: 2.4.0\n'
+                '      DEFAULT_BRANCH: "trunk"\n'
+                '      MAX_RELEASE_BYTES: 512\n'
+                '      INCLUDE_PRERELEASES: "false"  # stable\n'
+                '      AUTOSYNC_VERSION: "2.4.0"\n', encoding="utf-8")
+            code = fork_autosync.main(["install", "--repo", temp, "--upstream", "acme/widget",
+                                       "--force", "--skip-git-check"])
+            self.assertEqual(code, 0)
+            self.assertEqual(file.read_text(encoding="utf-8"),
+                             fork_autosync.render_workflow("acme/widget", "trunk", False, 512, False))
+
+    def test_upgrade_retains_existing_policy_until_explicitly_changed(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            file = Path(temp) / fork_autosync.WORKFLOW_RELATIVE_PATH
+            args = ["install", "--repo", temp, "--upstream", "acme/widget", "--skip-git-check"]
+            original = fork_autosync.render_workflow("acme/widget", "release/#2", False, 1024, True)
+            previous = original.replace(fork_autosync.SKILL_VERSION, "2.5.0")
+            file.parent.mkdir(parents=True)
+            for command in [args + ["--force"], ["render", "--upstream", "acme/widget", "--output", str(file)]]:
+                with self.subTest(command=command[0]):
+                    file.write_text(previous, encoding="utf-8")
+                    self.assertEqual(fork_autosync.main(command), 0)
+                    self.assertEqual(file.read_text(encoding="utf-8"), original)
+            self.assertEqual(fork_autosync.main(args + [
+                "--force", "--publish", "--include-prereleases", "--max-release-bytes", "0", "--branch", "main"
+            ]), 0)
+            self.assertEqual(file.read_text(encoding="utf-8"), fork_autosync.render_workflow("acme/widget", "main"))
+
+    def test_upgrade_rejects_ambiguous_release_policy_without_modifying_file(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            file = Path(temp) / fork_autosync.WORKFLOW_RELATIVE_PATH
+            file.parent.mkdir(parents=True)
+            original = fork_autosync.render_workflow("acme/widget", "main", keep_draft=True)
+            for change in ["", 'KEEP_DRAFT: "true" extra', 'KEEP_DRAFT: "false"\n      KEEP_DRAFT: "true"']:
+                with self.subTest(change=change):
+                    broken = original.replace('KEEP_DRAFT: "true"', change)
+                    file.write_text(broken, encoding="utf-8")
+                    code = fork_autosync.main(["install", "--repo", temp, "--upstream", "acme/widget",
+                                               "--force", "--skip-git-check"])
+                    self.assertEqual(code, 2)
+                    self.assertEqual(file.read_text(encoding="utf-8"), broken)
+
     def test_install_writes_lf_workflow(self) -> None:
         with tempfile.TemporaryDirectory() as temp:
             repo = Path(temp)
@@ -170,6 +234,44 @@ class InstallTests(unittest.TestCase):
                 code = fork_autosync.main(["install", "--repo", str(repo), "--upstream", "acme/widget"])
             self.assertEqual(code, 0)
             self.assertIn("当前 Git 分支：main", output.getvalue())
+
+
+class CheckUpdatesTests(unittest.TestCase):
+    def inspect(self, text, parent):
+        repo = {"name": "widget", "full_name": "me/widget", "fork": True, "default_branch": "main"}
+        def get(path):
+            if path == "user":
+                return {"login": "me"}
+            if path == "repos/me/widget/contents/.github/workflows/sync-upstream.yml?ref=main":
+                return {"content": base64.b64encode(text.encode()).decode()}
+            self.assertEqual(path, "repos/me/widget")
+            if isinstance(parent, Exception):
+                raise parent
+            return {"parent": parent}
+        output = io.StringIO()
+        with mock.patch.object(fork_autosync, "gh_api_json", side_effect=get), \
+             mock.patch.object(fork_autosync, "gh_api_paginated", return_value=[repo]), \
+             contextlib.redirect_stdout(output):
+            code = fork_autosync.main(["check-updates", "--owner", "me", "--verify-config", "--json"])
+        return code, json.loads(output.getvalue())[0]
+
+    def test_parent_failure_is_not_config_drift_or_success(self) -> None:
+        text = fork_autosync.render_workflow("acme/widget", "main")
+        for parent in (None, RuntimeError("HTTP 503")):
+            with self.subTest(parent=parent):
+                code, row = self.inspect(text, parent)
+                self.assertEqual((code, row["status"]), (1, "query_error"))
+
+    def test_config_check_detects_header_only_upgrades_even_for_newer_version(self) -> None:
+        text = fork_autosync.render_workflow("acme/widget", "main")
+        parent = {"full_name": "acme/widget", "default_branch": "main"}
+        self.assertEqual(self.inspect(text, parent)[0], 0)
+        for version in (fork_autosync.SKILL_VERSION, "99.1.0"):
+            stale = text.replace(fork_autosync.SKILL_VERSION, version).replace(
+                f'AUTOSYNC_VERSION: "{version}"', 'AUTOSYNC_VERSION: "2.4.0"')
+            code, row = self.inspect(stale, parent)
+            self.assertEqual((code, row["status"]), (1, "config_drift"))
+            self.assertIn("AUTOSYNC_VERSION", " ".join(row["config_issues"]))
 
 
 class ReleaseMigrationTests(unittest.TestCase):

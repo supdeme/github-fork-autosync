@@ -172,12 +172,12 @@ class AuditTests(unittest.TestCase):
         self.assertTrue(any("大小不符" in item for item in problems))
         self.assertEqual(extras, ["unexpected.txt"])
 
-        release["assets"] = [{"name": "安装 包.zip", "size": len(self.content), "digest": "sha256:00"}]
+        release["assets"] = [{"name": "安装 包.zip", "size": len(self.content), "digest": "sha256:00", "state": "uploaded"}]
         problems, _, _ = self.module.audit_metadata(release, self.expected, False)
         self.assertTrue(any("SHA-256 不符" in item for item in problems))
 
     def test_missing_digest_is_failure_when_required(self) -> None:
-        release = {"assets": [{"name": "安装 包.zip", "size": len(self.content), "digest": None}]}
+        release = {"assets": [{"name": "安装 包.zip", "size": len(self.content), "digest": None, "state": "uploaded"}]}
         problems, unknown, _ = self.module.audit_metadata(release, self.expected, True)
         self.assertEqual(unknown, [])
         self.assertTrue(any("未返回 SHA-256" in item for item in problems))
@@ -251,6 +251,8 @@ class FakeGitHub:
             return self.ok(json.dumps(self.upstream_releases[:1]))
         if rest[:2] == ("api", "repos/upstream/demo/releases/101"):
             return self.ok(json.dumps(self.upstream_release))
+        if rest[:2] == ("api", "repos/me/demo/releases/501"):
+            return self.ok(json.dumps(next(rel for rel in self.releases if rel["id"] == 501)))
         if rest[:2] == ("api", "repos/me/demo/releases?per_page=100"):
             if self.recent_release_errors > 0:
                 self.recent_release_errors -= 1
@@ -474,6 +476,78 @@ class ReleaseFlowTests(unittest.TestCase):
         self.assertTrue(fake.releases[0]["draft"])
         self.assertNotIn("published verified mirror release", stdout)
         self.assertIn("simulated upload failure", stderr)
+
+    def test_upload_resume_after_interrupted_batch_skips_verified_files(self) -> None:
+        class Interrupted(FakeGitHub):
+            def run(self, command, **kwargs):
+                if command[1:3] == ["release", "upload"] and not self.uploads:
+                    # 第一项已被服务端保存，剩余上传在网络中断时失败。
+                    super().run(command[:command.index("--") + 3])
+                    return self.fail("partial upload failure")
+                return super().run(command, **kwargs)
+
+        fake = Interrupted()
+        code, _, stderr = self.invoke(fake)
+        self.assertEqual(code, 0, stderr)
+        self.assertEqual(len(fake.uploads), 2)
+        uploaded = [name for batch in fake.uploads for name in batch["names"]]
+        self.assertCountEqual(uploaded, [*fake.files, "fork-autosync-manifest.json"])
+        self.assertFalse(fake.releases[0]["draft"])
+
+    def test_retry_stops_if_draft_is_published_elsewhere(self) -> None:
+        class PublishedDuringUpload(FakeGitHub):
+            def run(self, command, **kwargs):
+                if command[1:3] == ["release", "upload"] and not self.uploads:
+                    super().run(command[:command.index("--") + 3])
+                    self.releases[0]["draft"] = False
+                    return self.fail("lost connection")
+                return super().run(command, **kwargs)
+
+        fake = PublishedDuringUpload()
+        code, _, stderr = self.invoke(fake)
+        self.assertEqual(code, 1, stderr)
+        self.assertEqual(len(fake.uploads), 1)
+        self.assertEqual(len(fake.releases[0]["assets"]), 1)
+
+    def test_draft_resumes_after_restart_without_replacing_good_files(self) -> None:
+        fake = FakeGitHub()
+        self.environment["KEEP_DRAFT"] = "true"
+        self.assertEqual(self.invoke(fake)[0], 0)
+        release = fake.releases[0]
+        removed = release["assets"].pop(0)["name"]
+        del fake.target_files[(release["tag_name"], removed)]
+        code, _, stderr = self.invoke(fake)
+        self.assertEqual(code, 0, stderr)
+        self.assertEqual(fake.uploads[-1]["names"], [removed])
+        self.assertTrue(release["draft"])
+
+    def test_manifest_only_upgrade_does_not_transfer_binaries_in_either_mode(self) -> None:
+        for mode in ("true", "false"):
+            with self.subTest(keep_draft=mode):
+                fake = FakeGitHub()
+                self.environment.update(KEEP_DRAFT=mode, AUTOSYNC_VERSION="2.5.0")
+                self.assertEqual(self.invoke(fake)[0], 0)
+                fake.calls.clear()
+                self.environment["AUTOSYNC_VERSION"] = "2.6.0"
+                code, _, stderr = self.invoke(fake)
+                self.assertEqual(code, 0, stderr)
+                self.assertFalse(any(call[1:3] == ("release", "download") for call in fake.calls))
+                self.assertEqual(fake.uploads[-1]["names"], ["fork-autosync-manifest.json"])
+                manifest = json.loads(fake.target_files[("v1.2.3", "fork-autosync-manifest.json")])
+                self.assertEqual(manifest["generator_version"], "2.6.0")
+                self.assertEqual(fake.releases[0]["draft"], mode == "true")
+
+    def test_download_errors_do_not_include_signed_urls_in_logs(self) -> None:
+        class DownloadError(FakeGitHub):
+            def run(self, command, **kwargs):
+                if command[1:3] == ["release", "download"]:
+                    return self.fail('Get "https://example.org/file?sig=private-link": connection refused')
+                return super().run(command, **kwargs)
+
+        code, stdout, stderr = self.invoke(DownloadError())
+        self.assertEqual(code, 1)
+        self.assertNotIn("private-link", stdout + stderr)
+        self.assertIn("connection refused", stderr)
 
     def test_stable_only_mode_skips_newer_prerelease(self) -> None:
         fake = FakeGitHub()
@@ -741,6 +815,14 @@ class ReleaseFlowTests(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertIn("上游附件名不安全", stderr)
         self.assertFalse(any(call[1:3] == ("release", "download") for call in fake.calls))
+
+    def test_incomplete_upstream_upload_waits_without_creating_a_release(self) -> None:
+        fake = FakeGitHub()
+        fake.upstream_assets[0]["state"] = "starter"
+        code, _, stderr = self.invoke(fake)
+        self.assertEqual(code, 1)
+        self.assertIn("上游附件尚未上传完成", stderr)
+        self.assertFalse(any(call[1] == "release" for call in fake.calls))
 
     def test_upstream_release_change_during_download_is_rejected(self) -> None:
         fake = FakeGitHub()

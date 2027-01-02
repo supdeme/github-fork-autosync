@@ -157,6 +157,8 @@ jobs:
                   if proc.returncode == 0:
                       return proc.stdout
                   last_error = (proc.stderr or proc.stdout).strip()
+                  # 下载失败时 gh 可能把临时签名链接写进错误，公开日志只保留错误原因。
+                  last_error = re.sub(r"https?://[^\s\"'<>]+", "[URL]", last_error, flags=re.I)
                   if attempt < attempts:
                       delay = 2 ** attempt
                       print(f"gh 调用失败，{delay} 秒后重试（{attempt}/{attempts}）：{last_error}")
@@ -294,10 +296,9 @@ jobs:
                       mismatched.append(name)
                       continue
                   state = got.get("state")
-                  if state is not None and state != "uploaded":
+                  if state != "uploaded":
                       problems.append(f"附件尚未上传完成：{name}（state={state}）")
                       mismatched.append(name)
-                      continue
                   got_digest = normalized_digest(got.get("digest"))
                   if got_digest:
                       if got_digest != want["sha256"]:
@@ -472,31 +473,116 @@ jobs:
               print(f"updated published mirror release metadata: {upstream_release['tag_name']}")
 
 
-          def already_verified(release, assets, keep_draft):
-              # 只有两端都能确认完整 SHA-256、文件集合、大小、状态及清单时才能免下载。
+          def verified_from_api(existing, assets):
+              """仅当全部上游附件都能双向校验时才复用；生成清单在下一步独立比对。"""
+              if existing is None:
+                  return None
               reported = []
               for asset in sorted(assets, key=lambda item: item["name"]):
                   digest = normalized_digest(asset.get("digest"))
                   if asset.get("state") != "uploaded" or not re.fullmatch(r"sha256:[a-f0-9]{64}", digest):
-                      return False
+                      return None
                   reported.append({"name": asset["name"], "size": int(asset["size"]), "sha256": digest})
-              tag = release["tag_name"]
-              existing = find_release(TARGET, tag)
-              if not existing:
-                  return False
-              require_owned_release(existing, tag, keep_draft)
-              if existing.get("draft") is not keep_draft:
-                  return False
-              _, expected = build_manifest(release, reported)
-              if any(a.get("state") != "uploaded" for a in existing.get("assets", [])):
-                  return False
-              if inspect_metadata(existing, expected, require_digest=True)["problems"]:
-                  return False
-              if not keep_draft:
-                  sync_channel(existing, release)
-              label = "draft mirror verified" if keep_draft else "already mirrored and verified"
-              print(f"{label}: {tag} (API SHA-256; no download)")
-              return True
+              binaries = [a for a in existing["assets"] if a["name"] != MANIFEST_NAME]
+              if inspect_metadata({"assets": binaries}, reported, require_digest=True)["problems"]:
+                  return None
+              return reported
+
+
+          def upload_draft(existing, paths, expected, keep_draft, attempts=3):
+              """逐批回查同一份草稿。断线后仅上传未通过校验的文件。"""
+              tag, release_id = existing["tag_name"], existing["id"]
+              for start in range(0, len(paths), BATCH_SIZE):
+                  batch = paths[start : start + BATCH_SIZE]
+                  for attempt in range(1, attempts + 1):
+                      current = gh_json("api", f"repos/{TARGET}/releases/{release_id}")
+                      require_owned_release(current, tag, keep_draft)
+                      if current["id"] != release_id or current["tag_name"] != tag or current.get("draft") is not True:
+                          raise CommandError("目标草稿已变化或已发布，停止上传")
+                      status = inspect_metadata(current, expected, require_digest=True)
+                      if status["extras"]:
+                          raise CommandError("目标草稿存在非镜像附件，拒绝覆盖：" + ", ".join(status["extras"]))
+                      needed = set(status["missing"] + status["mismatched"])
+                      pending = [path for path in batch if path.name in needed]
+                      if not pending:
+                          break
+                      if any(not path.is_file() for path in pending):
+                          raise CommandError("远端附件在校验后变化，请重新运行")
+                      try:
+                          gh("release", "upload", "--repo", TARGET, "--clobber", "--", tag,
+                             *map(str, pending), attempts=1)
+                          print(f"uploaded {len(pending)} files to mirror draft")
+                          break
+                      except CommandError:
+                          if attempt == attempts:
+                              raise
+                          print("草稿上传中断，重新检查已上传的文件")
+                          time.sleep(2 ** attempt)
+
+
+          def download_verified(upstream_release, upstream_assets, upstream_names, total_asset_bytes,
+                                include_prereleases, stage):
+              tag = upstream_release["tag_name"]
+              work = stage.parent
+              if upstream_assets:
+                  reserve = 256 * 1024 * 1024
+                  free = shutil.disk_usage(work).free
+                  if total_asset_bytes + reserve > free:
+                      raise CommandError(
+                          f"runner 可用磁盘不足：附件共 {total_asset_bytes} 字节，"
+                          f"可用 {free} 字节，并需预留 {reserve} 字节安全空间"
+                      )
+                  upstream_snapshot = asset_snapshot(upstream_assets)
+                  gh(
+                      "release",
+                      "download",
+                      "--repo",
+                      UPSTREAM,
+                      "--dir",
+                      str(stage),
+                      "--pattern",
+                      "*",
+                      "--clobber",
+                      "--",
+                      tag,
+                  )
+                  release_after_download = gh_json(
+                      "api", f"repos/{UPSTREAM}/releases/{upstream_release['id']}"
+                  )
+                  assets_after_download = paginated(
+                      f"repos/{UPSTREAM}/releases/{upstream_release['id']}/assets?per_page=100"
+                  )
+                  if (
+                      release_after_download.get("id") != upstream_release.get("id")
+                      or release_after_download.get("tag_name") != tag
+                      or release_after_download.get("draft")
+                      or (include_prereleases == "false" and release_after_download.get("prerelease"))
+                      or asset_snapshot(assets_after_download) != upstream_snapshot
+                  ):
+                      raise CommandError("上游 Release 在下载期间发生变化，请重新运行以获取一致快照")
+                  upstream_release = release_after_download
+              downloaded_names = {path.name for path in stage.iterdir() if path.is_file()}
+              if downloaded_names != upstream_names or any(not path.is_file() for path in stage.iterdir()):
+                  raise CommandError(
+                      f"上游下载结果与 API 附件列表不一致：期望 {sorted(upstream_names)}，实际 {sorted(downloaded_names)}"
+                  )
+
+              verified_assets = []
+              for asset in sorted(upstream_assets, key=lambda item: item["name"]):
+                  name = asset["name"]
+                  path = stage / name
+                  if not path.is_file():
+                      raise CommandError(f"上游下载后缺少附件：{name}")
+                  if path.stat().st_size != int(asset["size"]):
+                      raise CommandError(f"上游下载后大小不符：{name}")
+                  digest = sha256_file(path)
+                  reported = normalized_digest(asset.get("digest"))
+                  if reported and reported != digest:
+                      raise CommandError(f"上游附件 digest 与本地 SHA-256 不符：{name}")
+                  verified_assets.append(
+                      {"name": name, "size": int(asset["size"]), "sha256": digest}
+                  )
+              return upstream_release, verified_assets
 
 
           def main():
@@ -553,6 +639,8 @@ jobs:
                           raise CommandError(f"上游附件名重复：{name}")
                       if name == MANIFEST_NAME:
                           raise CommandError(f"上游附件名与镜像清单冲突：{MANIFEST_NAME}")
+                      if asset.get("state") != "uploaded":
+                          raise CommandError(f"上游附件尚未上传完成：{name}，稍后重试")
                       try:
                           size = int(asset.get("size", -1))
                       except (TypeError, ValueError) as error:
@@ -567,75 +655,38 @@ jobs:
                           f"上游附件总量 {total_asset_bytes} 字节超过 MAX_RELEASE_BYTES={max_release_bytes} 上限"
                       )
 
-                  if already_verified(upstream_release, upstream_assets, keep_draft):
-                      return
-
-                  # 2. 下载上游附件并计算 SHA-256。若上游提供了 digest，必须与本地计算结果一致。
+                  # 2. 先按名称、状态、大小、SHA-256 核对二进制文件，缺少证据才下载。
+                  existing = find_release(TARGET, tag)
+                  if existing is not None:
+                      require_owned_release(existing, tag, keep_draft)
                   stage = work / "upstream-assets"
                   stage.mkdir()
-                  if upstream_assets:
-                      reserve = 256 * 1024 * 1024
-                      free = shutil.disk_usage(work).free
-                      if total_asset_bytes + reserve > free:
-                          raise CommandError(
-                              f"runner 可用磁盘不足：附件共 {total_asset_bytes} 字节，"
-                              f"可用 {free} 字节，并需预留 {reserve} 字节安全空间"
-                          )
-                      upstream_snapshot = asset_snapshot(upstream_assets)
-                      gh(
-                          "release",
-                          "download",
-                          "--repo",
-                          UPSTREAM,
-                          "--dir",
-                          str(stage),
-                          "--pattern",
-                          "*",
-                          "--clobber",
-                          "--",
-                          tag,
+                  verified_assets = verified_from_api(existing, upstream_assets)
+                  reused = verified_assets is not None
+                  if not reused:
+                      upstream_release, verified_assets = download_verified(
+                          upstream_release, upstream_assets, upstream_names, total_asset_bytes,
+                          include_prereleases, stage,
                       )
-                      release_after_download = gh_json(
-                          "api", f"repos/{UPSTREAM}/releases/{upstream_release['id']}"
-                      )
-                      assets_after_download = paginated(
-                          f"repos/{UPSTREAM}/releases/{upstream_release['id']}/assets?per_page=100"
-                      )
-                      if (
-                          release_after_download.get("id") != upstream_release.get("id")
-                          or release_after_download.get("tag_name") != tag
-                          or release_after_download.get("draft")
-                          or (include_prereleases == "false" and release_after_download.get("prerelease"))
-                          or asset_snapshot(assets_after_download) != upstream_snapshot
-                      ):
-                          raise CommandError("上游 Release 在下载期间发生变化，请重新运行以获取一致快照")
-                      upstream_release = release_after_download
-                  downloaded_names = {path.name for path in stage.iterdir() if path.is_file()}
-                  if downloaded_names != upstream_names or any(not path.is_file() for path in stage.iterdir()):
-                      raise CommandError(
-                          f"上游下载结果与 API 附件列表不一致：期望 {sorted(upstream_names)}，实际 {sorted(downloaded_names)}"
-                      )
-
-                  verified_assets = []
-                  for asset in sorted(upstream_assets, key=lambda item: item["name"]):
-                      name = asset["name"]
-                      path = stage / name
-                      if not path.is_file():
-                          raise CommandError(f"上游下载后缺少附件：{name}")
-                      if path.stat().st_size != int(asset["size"]):
-                          raise CommandError(f"上游下载后大小不符：{name}")
-                      digest = sha256_file(path)
-                      reported = normalized_digest(asset.get("digest"))
-                      if reported and reported != digest:
-                          raise CommandError(f"上游附件 digest 与本地 SHA-256 不符：{name}")
-                      verified_assets.append(
-                          {"name": name, "size": int(asset["size"]), "sha256": digest}
-                      )
+                      # 下载可能很久，操作目标前重新检查归属及发布状态。
+                      existing = find_release(TARGET, tag)
+                      if existing is not None:
+                          require_owned_release(existing, tag, keep_draft)
 
                   # 3. 生成内容确定的来源清单，重复运行不会因为它变化而反复上传。
                   manifest_bytes, expected = build_manifest(upstream_release, verified_assets)
                   manifest_path = work / MANIFEST_NAME
                   manifest_path.write_bytes(manifest_bytes)
+
+                  if reused and existing.get("draft") is keep_draft:
+                      status = inspect_metadata(existing, expected, require_digest=True)
+                      if not status["problems"]:
+                          if not keep_draft:
+                              sync_channel(existing, upstream_release)
+                          label = "draft mirror verified" if keep_draft else "already mirrored and verified"
+                          print(f"{label}: {tag} (API SHA-256; no download)")
+                          return
+                      print("上游附件已验证，仅核对并刷新来源清单")
 
                   # 4. 先确认同名 Release 确实由本镜像器创建；已发布镜像只允许无损增量补齐。
                   stage_removed = False
@@ -644,9 +695,6 @@ jobs:
                   published_explicit_replace = False
                   published_manifest_needs_upload = False
                   upstream_repo = UPSTREAM.split("/", 1)[1]
-                  existing = find_release(TARGET, tag)
-                  if existing is not None:
-                      require_owned_release(existing, tag, keep_draft)
                   if existing and not existing.get("draft"):
                       published_mode = True
                       status = inspect_metadata(existing, expected, require_digest=False)
@@ -740,14 +788,7 @@ jobs:
                           print(f"created draft mirror release: {tag}")
                       require_owned_release(existing, tag, keep_draft)
 
-                  if existing.get("draft"):
-                      draft_status = inspect_metadata(existing, expected, require_digest=False)
-                      if draft_status["extras"]:
-                          raise CommandError(
-                              "目标草稿存在非镜像附件，拒绝覆盖：" + ", ".join(map(str, draft_status["extras"]))
-                          )
-
-                  # 6. 草稿用 --clobber 安全重试；已发布镜像只补缺失的上游附件，生成清单单独刷新。
+                  # 6. 草稿断点续传；已发布镜像只补缺失的上游附件，生成清单单独刷新。
                   if published_mode:
                       if published_explicit_replace:
                           for start in range(0, len(published_upstream_paths), BATCH_SIZE):
@@ -788,22 +829,7 @@ jobs:
                   else:
                       upload_paths = [stage / item["name"] for item in verified_assets]
                       upload_paths.append(manifest_path)
-                      upload_batches = [
-                          upload_paths[start : start + BATCH_SIZE]
-                          for start in range(0, len(upload_paths), BATCH_SIZE)
-                      ]
-                      for batch in upload_batches:
-                          gh(
-                              "release",
-                              "upload",
-                              "--repo",
-                              TARGET,
-                              "--clobber",
-                              "--",
-                              tag,
-                              *map(str, batch),
-                          )
-                      print(f"uploaded {len(upload_paths)} files to mirror release")
+                      upload_draft(existing, upload_paths, expected, keep_draft)
                   if not stage_removed:
                       shutil.rmtree(stage)
                       stage_removed = True

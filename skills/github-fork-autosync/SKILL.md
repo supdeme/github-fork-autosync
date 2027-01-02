@@ -1,20 +1,20 @@
 ---
 name: github-fork-autosync
-description: 把公开 GitHub 上游仓库 Fork 到请求者账号，安装每日源码快照同步与可恢复、可校验的最新 Release 镜像；适用于“把我的 Fork 配成自动跟随上游”“备份最新安装包并验证附件”“只备份不公开发布”等请求。
+description: 把公开 GitHub 上游仓库 Fork 到请求者账号，安装每日源码快照同步与可恢复、可校验的最新 Release 镜像；适用于“把我的 Fork 配成自动跟随上游”“备份最新安装包并验证附件”“只备份不公开发布”“检查或升级现有 Fork 的同步配置”等请求。
 ---
 
-# GitHub Fork 自动同步 v2.5.0
+# GitHub Fork 自动同步 v2.6.0
 
 目标：让请求者账号下有一个能独立使用、每日跟随上游默认分支、并备份上游最新已发布 Release 的 Fork。
 
 唯一事实来源：
 
 - 工作流模板：`references/sync-upstream.yml`
-- 安装工具：仓库根目录 `scripts/fork_autosync.py`
-- 给人看的完整指南：仓库根目录 `README.md`
+- 安装工具：本技能目录下的 `scripts/fork_autosync.py`，命令以本目录为起点，使用 Python 3.10+
+- 完整指南：[仓库 README](https://github.com/supdeme/github-fork-autosync#readme)
 - 排错：`references/troubleshooting.md`
 
-不要从旧聊天记录或 README 历史版本复制 YAML；始终读取当前模板。
+不要从旧聊天记录或 README 历史版本复制 YAML；始终读取当前模板。只要求巡检时直接使用第 9 节的只读命令，无需创建 Fork、安装或修改任何工作流。
 
 ## 1. 先确认范围
 
@@ -59,7 +59,7 @@ python scripts/fork_autosync.py install --repo <本地 Fork 目录> --upstream <
 
 脚本只写本地文件，不自动 commit 或 push。`install` 默认确认目标是 Git 仓库并打印当前分支，纯文件目录可显式加 `--skip-git-check`。它会按 Git 规则校验分支名，拒绝以 `-` 开头、非法引用以及包含 `${{`/`}}` 的 Actions 表达式注入，并用 YAML 双引号写入字符串配置；生成文件头部还会记录完整 `Upstream-URL` 与 `github-fork-autosync-version`。默认镜像最新已发布 Release（含 prerelease）；传入 `--stable-only` 时写入 `INCLUDE_PRERELEASES: "false"`，只选择最新稳定版；`--max-release-bytes` 可设置附件总量上限。现有 workflow 内容不同且未传 `--force` 时它会拒绝覆盖。
 
-若目标是保留未公开的备份，使用 `install/render --keep-draft`。先确认允许保存附件；草稿存在 GitHub 上，有推送权限的用户可以访问。仅草稿模式和默认发布模式使用独立标题，不能相互接管。升级已有配置时保留原模式。
+若目标是保留未公开的备份，使用 `install/render --keep-draft`。先确认允许保存附件；草稿存在 GitHub 上，有推送权限的用户可以访问。仅草稿模式和默认发布模式使用独立标题，不能相互接管。升级已有配置时用 `install --force` 或 `render --output <已有文件>`，不传选项会继承分支、是否包含预发布版、容量上限和草稿模式。不要用 shell 重定向覆盖旧文件。只有明确要求改变原策略时才用 `--publish`、`--include-prereleases` 或其他覆盖参数。
 
 也可以 `render --upstream ... --branch ...` 输出到标准输出。纯浏览器用户手动复制模板到 `.github/workflows/sync-upstream.yml`。替换四个占位值，按需修改已有的 KEEP_DRAFT：
 
@@ -115,12 +115,12 @@ KEEP_DRAFT: "false"          # true：校验成功后保留草稿，不公开发
 模板用内嵌 Python 3 与 runner 预装的 `gh` 完成事务式镜像：
 
 1. 查询上游符合策略的最新一个**已发布** Release；草稿不算。`INCLUDE_PRERELEASES: "true"` 时包含 prerelease；为 `"false"` 时按 GitHub 列表顺序选择最新的非 prerelease 稳定版。没有候选时输出跳过信息，不自行打包。
-2. 取该 Release 全部分页附件，先校验附件名非空、无路径分隔符、无重复且不与生成清单冲突，并核算附件总大小。若 `MAX_RELEASE_BYTES > 0`，超过上限时在下载前失败；若两端所有附件的名称、大小、已上传状态、SHA-256 及预期清单摘要均一致，可跳过下载并按模式验收，已发布版仍检查预发布标记。需要下载时要求 runner 可用空间大于“附件总量 + 256 MiB”。随后用 `gh release download` 下载并核对本地文件集合与 API 列表一致。
+2. 取该 Release 全部分页附件，先校验附件名非空、无路径分隔符、无重复且不与生成清单冲突，并核算附件总大小。若 `MAX_RELEASE_BYTES > 0`，超过上限时在下载前失败；若两端所有原始附件的名称、大小、已上传状态和 SHA-256 均一致，可跳过下载，独立核对清单并按需刷新。已发布版仍检查预发布标记。需要下载时要求 runner 可用空间大于“附件总量 + 256 MiB”。随后用 `gh release download` 下载并核对本地文件集合与 API 列表一致。
 3. 逐项核对文件存在、大小和本地 SHA-256；若上游 API 有 `digest`，必须与本地一致。
 4. 下载后重新读取同一 Release ID 与附件列表，比较 Release ID、tag 以及附件 ID、name、size、state、digest 快照；任一变化都放弃本次运行，避免拼接不同时间点的元数据与文件。
 5. 生成确定性的 `fork-autosync-manifest.json`，包含生成器名与版本、来源仓库、Release ID、标签、标题、URL、发布时间、预发布标志、上游说明、各附件大小和 SHA-256。不得加入当前时间戳，否则每次运行都会改变 digest。
 6. 目标无同名 Release 时先创建草稿；创建命令报错但服务端可能已经成功时，按 tag 回查。等待草稿可见时只读取最近一页 `releases?per_page=100`，按 2、4、8 秒递增间隔最多重查 6 次，不再分页读取全部历史。GitHub 的 `/releases/tags/{tag}` 不返回草稿，不要用它替代该等待；等待期间的临时网络错误或 5xx 会继续利用剩余重试窗口。只有回查仍是草稿才继续；若已被并发发布则停止并要求重跑，让已发布镜像走无损校验路径。默认发布模式下，已有同 tag Release 的标题必须严格匹配“上游仓库名 + tag +（自动镜像备份）”，或旧版“上游仓库名 + tag +（镜像备份）”。仅草稿模式只认“上游仓库名 + tag +（仅草稿备份）”且未发布的草稿。其他情况拒绝接管。
-7. 新草稿或遗留草稿每批最多 8 个文件，使用 `--clobber` 和有限次重试保持幂等。附件名直接采用 GitHub API 返回的规范化名称；`gh` 用参数数组调用，不拼 shell。GitHub 会把空格规范化为点，不要承诺保留本地原始空格文件名。
+7. 草稿每批最多 8 个文件。每批和重试前按 ID 回查，确认标签、归属及草稿状态，仅对缺失或校验不通过的文件使用 `--clobber`。附件名直接采用 GitHub API 返回的规范化名称；`gh` 用参数数组调用，不拼 shell。GitHub 会把空格规范化为点，不要承诺保留本地原始空格文件名。
 8. 上传后用远端附件元数据核对名称、大小和上传状态。草稿缺少可核对 API digest 时不得发布，保留草稿等下次重试；已发布镜像允许保留缺少 API digest 的旧附件，改由最终回读计算 SHA-256。
 9. 已发布镜像只对缺失的上游附件做无 `--clobber` 增量上传。一次上传报错后重新读取远端，只把仍标记为缺失的文件加入下一次重试；已经成功的附件不再重复提交，发现同名但状态或摘要异常的附件则停止。
 10. `fork-autosync-manifest.json` 是生成的元数据文件，与上游附件分开处理。上游标题、说明或预发布标记变化导致清单过期时，可以只用 `--clobber` 刷新这份清单。已发布上游附件默认不走该覆盖路径；只有 workflow_dispatch 输入精确等于 `REPLACE_PUBLISHED_ASSETS` 时才允许覆盖变化/缺失的预期附件，额外附件仍拒绝。
@@ -153,7 +153,7 @@ API 读取最近一次 workflow run/commit 时注意缓存；普通 contents API
 
 ## 9. 升级与排错
 
-从旧版升级时，整份替换 Fork 中的 `.github/workflows/sync-upstream.yml`；不需要改分支内容。第一次运行会核对标题标记，只对已发布镜像做无损增量补齐；人工 Release 或内容冲突会失败并等待人工处理。
+从旧版升级时，先核对原配置并使用第 4 节的命令重新生成 `.github/workflows/sync-upstream.yml`。自定义步骤或定时需单独比对并保留；不要只改版本号。第一次运行会核对标题标记，只对已发布镜像做无损增量补齐；人工 Release 或内容冲突会失败并等待人工处理。
 
 排错时读 `references/troubleshooting.md`，并遵循：
 
@@ -174,15 +174,15 @@ python scripts/fork_autosync.py scan-legacy-titles --repo owner/repo
 ### 版本检查与升级
 
 - `python scripts/fork_autosync.py --version` 显示 CLI/skill 版本；工作流头部 `# github-fork-autosync-version:` 使用同一常量。
-- `python scripts/fork_autosync.py check-updates --owner <账号>` 只读检查 Fork，区分 current、outdated、newer_than_cli、missing、legacy、config_drift、query_error；`--only-with-workflow`、`--ignore` 可筛选，`--verify-config` 额外校验 parent、Upstream-URL、分支和配置格式。
+- `python scripts/fork_autosync.py check-updates --owner <账号>` 只读检查 Fork，区分 current、outdated、newer_than_cli、missing、legacy、config_drift、query_error；`--only-with-workflow`、`--ignore` 可筛选，`--verify-config` 额外校验 parent、Upstream-URL、分支、配置格式和运行版本。查不到上游资料时为 `query_error`，不能算作通过。
 - `python scripts/fork_autosync.py inventory --repo owner/repo` 只读统计自动镜像版本的附件数量、占用空间和 manifest 状态；不会删除任何 Release。
 - 巡检后仍需重新 render、检查 diff、提交；不要只改版本注释。
 
 ## 10. 授权边界
 
-本技能自身代码采用仓库根目录 `LICENSE` 的 **非商业使用许可 1.0**。它是 source-available，不是 OSI 开源许可；再分发需保留 LICENSE 与版权声明，商业使用需另行书面许可。
+本技能自身代码采用随技能附带的 `LICENSE` 的 **非商业使用许可 1.0**。它是 source-available，不是 OSI 开源许可；再分发需保留 LICENSE 与版权声明，商业使用需另行书面许可。
 
-Fork 来的第三方源码和二进制继续遵循各自上游许可证。不要擅自改上游 LICENSE，也不要在未确认再分发权的情况下公开分发受限二进制。若连备份都不允许，不要复制附件。用户自己原创仓库若明确要求相同非商业策略，直接复用根目录 LICENSE；不再引用已删除的旧模板路径。
+Fork 来的第三方源码和二进制继续遵循各自上游许可证。不要擅自改上游 LICENSE，也不要在未确认再分发权的情况下公开分发受限二进制。若连备份都不允许，不要复制附件。用户自己原创仓库若明确要求相同非商业策略，直接复用随附 LICENSE；不再引用已删除的旧模板路径。
 
 ## 11. 向用户汇报
 

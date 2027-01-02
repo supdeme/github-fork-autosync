@@ -4,6 +4,9 @@
 
 ## 配置与工作流注册
 
+- `不能可靠读取旧工作流`：先检查报错字段是否缺失、重复或格式损坏；明确原策略后再修正或显式传参。切勿用 `>` 重定向到原文件，避免丢失已有配置。
+- 独立安装后找不到脚本：检查是否复制了整个技能目录，包括 `scripts/` 和 `references/`，从包含 `SKILL.md` 的目录执行命令。
+
 - `请先把 UPSTREAM、DEFAULT_BRANCH、INCLUDE_PRERELEASES 和 MAX_RELEASE_BYTES 的占位符替换为真实值`：用脚本重新生成，或把四处 `<...>` 换成真实配置，尖括号一起删掉。
 - `UPSTREAM 必须为 owner/repo 格式`：不要写完整 URL、自己的 Fork 或多余斜杠。
 - `UPSTREAM 不能指向当前 Fork 仓库自身`：把配置改回真正的上游；不要通过关闭检查绕过。
@@ -14,7 +17,7 @@
 - Actions 左侧没有工作流：确认文件路径是 `.github/workflows/sync-upstream.yml`，且文件在 Fork 默认分支上。
 - YAML 报无效：优先用 `scripts/fork_autosync.py install` 生成；手工粘贴若破坏缩进，用上传文件而不是网页编辑器键盘注入。
 - `# Upstream-URL: __UPSTREAM_URL__` 仍存在：手工安装时把整行替换为 `# Upstream-URL: https://github.com/owner/repo`，或用 `fork_autosync.py render/install` 重新生成。
-- `github-fork-autosync-version: __VERSION__` 仍存在：手工安装时替换为当前版本，例如 `2.5.0`；`AUTOSYNC_VERSION: "__VERSION__"` 也要一起替换，或用脚本重新渲染。
+- `github-fork-autosync-version: __VERSION__` 仍存在：手工安装时替换为当前版本，例如 `2.6.0`；`AUTOSYNC_VERSION: "__VERSION__"` 也要一起替换，或用脚本重新渲染。
 - `目标目录不是 Git 仓库`：确认 `--repo` 指向 Fork 的 checkout，不要指向空目录；只生成/覆盖文件时可显式加 `--skip-git-check`。
 - 上游默认分支不是 `main`：改 `DEFAULT_BRANCH`；如果 Fork 默认分支不同，确保默认分支也有同一份工作流文件以完成注册。
 
@@ -28,6 +31,10 @@
 - 本地文件消失：这是 v2 快照语义。除 `.github/workflows/` 外，本地改动不保留。恢复自己的改动用独立分支或仓库。
 
 ## Release 镜像
+
+- `上游附件尚未上传完成`：待上游发布者传完附件再运行。
+- `草稿上传中断`：重试前会回查草稿，只传缺失或校验不符的文件。若有人已发布该草稿，工作流停止上传。
+- `上游附件已验证，仅核对并刷新来源清单`：原始附件 SHA-256 已匹配，仅清单需要进一步处理。
 
 - `upstream has no published releases, skip mirroring`：上游没有已发布 Release，不要自行打包。
 - `already mirrored and verified: <tag>`：目标附件与来源清单完整，且名称、大小、digest 已核对。
@@ -79,8 +86,8 @@
 ## 版本巡检
 
 - `fork_autosync.py --version` 与工作流头部版本应一致；无文件显示 `missing`，有文件但无版本标记显示 `legacy`。
-- `check-updates --owner <账号>` 只读扫描所有 Fork；退出码 1 表示至少一个仓库缺失或落后，不代表命令执行失败。
-- `check-updates` 的 `query_error` 表示 API 临时错误，不等同于 missing/legacy；`config_drift` 表示版本是 current 但 parent、Upstream-URL、分支或配置格式异常，可用 `--only-with-workflow`、`--ignore` 缩小范围。
+- `check-updates --owner <账号>` 只读扫描所有 Fork；退出码 1 表示至少一个仓库需处理或未能完成查询，请查看具体状态。
+- `check-updates` 的 `query_error` 表示 API 查询未成功或上游资料不完整；`config_drift` 表示版本已是当前或更高，但上游、分支、配置格式或 `AUTOSYNC_VERSION` 与预期不符，可用 `--only-with-workflow`、`--ignore` 缩小范围。
 - `inventory --repo owner/repo` 只读统计自动镜像 Release 占用；它不会执行清理或删除。
 
 ## 验收 API 提示

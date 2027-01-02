@@ -17,7 +17,7 @@
 - Actions 左侧没有工作流：确认文件路径是 `.github/workflows/sync-upstream.yml`，且文件在 Fork 默认分支上。
 - YAML 报无效：优先用 `scripts/fork_autosync.py install` 生成；手工粘贴若破坏缩进，用上传文件而不是网页编辑器键盘注入。
 - `# Upstream-URL: __UPSTREAM_URL__` 仍存在：手工安装时把整行替换为 `# Upstream-URL: https://github.com/owner/repo`，或用 `fork_autosync.py render/install` 重新生成。
-- `github-fork-autosync-version: __VERSION__` 仍存在：手工安装时替换为当前版本，例如 `2.6.0`；`AUTOSYNC_VERSION: "__VERSION__"` 也要一起替换，或用脚本重新渲染。
+- `github-fork-autosync-version: __VERSION__` 仍存在：手工安装时替换为当前版本，例如 `2.7.0`；`AUTOSYNC_VERSION: "__VERSION__"` 也要一起替换，或用脚本重新渲染。
 - `目标目录不是 Git 仓库`：确认 `--repo` 指向 Fork 的 checkout，不要指向空目录；只生成/覆盖文件时可显式加 `--skip-git-check`。
 - 上游默认分支不是 `main`：改 `DEFAULT_BRANCH`；如果 Fork 默认分支不同，确保默认分支也有同一份工作流文件以完成注册。
 
@@ -71,7 +71,7 @@
 - `Actions has been disabled for this repository`（HTTP 422），但 `actions/permissions` 仍显示 `enabled: true`、workflow 显示 `active`：这是 GitHub 在公共 Fork 上设置的独立 Fork 级禁用。先在 Actions 页面禁用所有不需要的继承工作流，只保留 `Sync fork with upstream`，再由仓库所有者点击 “I understand my workflows, go ahead and re-enable them”。该状态不能被 permissions API 清除，不要反复 PUT 权限或重复派发。
 - 手动 **Run workflow** 报 `Workflow details could not be loaded`：用 `gh run list` 或 REST API 核对是否真的生成 run；不要依赖不稳定的弹窗坐标反复点。
 - 运行排队很久：顶部 concurrency 会把同仓库任务串行，等前一个上传结束。不要连续手动触发一堆相同任务。
-- 60 天没有仓库活动后定时任务停了：上游恢复更新时到 Actions 手动运行一次；稳定不变的归档没有必要制造空提交保活。
+- 60 天没有仓库活动后定时任务停了：到 Actions 检查状态，先重新启用已停用的工作流，再手动运行验证，无需制造空提交保活。
 - 上游 workflow 发失败邮件：Fork 保留了旧 CI/发布流程，任务可能缺密钥。检查并禁用不需要的上游 workflow，只保留本同步任务。
 - Fork 无法改私有：按 GitHub 规则离开 Fork 网络或改用 Import；之后同步逻辑仍可运行，但页面不再有 Sync fork。
 
@@ -84,6 +84,9 @@
 - `scan-legacy-titles --repo owner/repo` 只读列出整个仓库的 current / migratable / blocked；支持 `--json`。
 
 ## 版本巡检
+
+- `audit` 退出码 1：先打开报告中异常行的运行链接。若无记录，检查默认分支、工作流是否启用和运行记录是否过期。若查询失败，在本地用 `--repos 仓库名 --json` 读取具体原因。
+- `upgrade` 默认预览。`skipped` 表示未写入，请核对原因；自定义定时、额外步骤和非标准注释都需人工合并。遇到 HTTP 409、连接中断或 `unverified`，先检查远端最新提交和工作流，避免重复写入。
 
 - `fork_autosync.py --version` 与工作流头部版本应一致；无文件显示 `missing`，有文件但无版本标记显示 `legacy`。
 - `check-updates --owner <账号>` 只读扫描所有 Fork；退出码 1 表示至少一个仓库需处理或未能完成查询，请查看具体状态。

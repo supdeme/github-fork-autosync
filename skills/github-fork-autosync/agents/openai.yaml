@@ -1,4 +1,4 @@
 interface:
   display_name: "GitHub Fork 自动同步"
-  short_description: "同步上游源码、校验最新版附件，支持仅备份草稿和检查现有 Fork 配置"
-  default_prompt: "用 $github-fork-autosync 检查我的 Fork 同步版本和配置，列出具体问题及修复建议。"
+  short_description: "同步源码和安装包，巡检 Fork 运行状态、上游动态并批量升级工作流"
+  default_prompt: "用 $github-fork-autosync 巡检我的公开 Fork，列出异常、上游状态和可升级的工作流，先只预览。"

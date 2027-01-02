@@ -1,4 +1,4 @@
-# GitHub Fork 自动同步器 v2.6.0
+# GitHub Fork 自动同步器 v2.7.0
 
 把别人的 GitHub 仓库复制到自己账号下，每天跟随上游默认分支，并把上游最新一个已发布 Release 的附件原样备份到自己仓库。
 
@@ -10,6 +10,7 @@
 
 - `$github-fork-autosync 把 owner/repo Fork 到我的账号，每天跟踪默认分支，安装包只备份成草稿，运行一次并核对清单。`
 - `$github-fork-autosync 检查我的 Fork 同步配置和版本，只列出有问题的仓库，不改任何文件。`
+- `$github-fork-autosync 巡检我的 Fork，列出同步失败、版本落后和上游已归档的仓库，预览可批量升级的范围。`
 
 若使用命令行，以下命令既可以在仓库根目录运行，也可在独立的技能目录运行。
 
@@ -110,8 +111,8 @@ KEEP_DRAFT: "false"             # true 时仅存为草稿，不公开发布
 同时把两处 `__VERSION__` 替换为当前 skill 版本（文件头与 `AUTOSYNC_VERSION`）：
 
 ```yaml
-# github-fork-autosync-version: 2.6.0
-AUTOSYNC_VERSION: "2.6.0"
+# github-fork-autosync-version: 2.7.0
+AUTOSYNC_VERSION: "2.7.0"
 ```
 
 不要填自己的用户名作为 `UPSTREAM`，否则会同步自己。文件名必须是 `.yml` 或 `.yaml`；GitHub Actions 只识别默认分支上的工作流配置。
@@ -203,6 +204,23 @@ python scripts/fork_autosync.py scan-legacy-titles --repo supdeme/example
 
 该命令只读，输出 `current`、`migratable`、`blocked` 及原因；支持 `--json`。
 
+## 每日巡检与批量升级
+
+本仓库的 [Fork 巡检](https://github.com/supdeme/github-fork-autosync/actions/workflows/audit.yml) 计划每天北京时间 **21:13** 运行。点进一次运行的 **Summary**，优先看表格顶部的异常，点击同步结果可打开对应的 Actions 记录。巡检使用只读权限，仅列出仓库所有者的公开 Fork，不会代为升级或发布 Release。
+
+在自己的账号启用时，把 [audit.yml](.github/workflows/audit.yml)、仓库入口和技能目录放在自己拥有的非 Fork 仓库中，启用 Actions。工作流按仓库所有者自动选取账号，不需要个人令牌。只复制技能目录即可在本地用已登录的 `gh` 运行：
+
+```sh
+python scripts/fork_autosync.py audit --owner supdeme --public-only
+python scripts/fork_autosync.py upgrade --owner supdeme --repos galaxy,sculta
+python scripts/fork_autosync.py upgrade --owner supdeme --repos galaxy,sculta --apply
+```
+
+- **巡检**：只统计默认分支最近 30 条运行里的定时和手动同步。最近一次已完成的同步失败时，即使有新的同步在跑，也保留失败提示。停用、无记录、超时（默认 48 小时）、查询失败、缺失或非标准工作流等需排查的情况返回 1。仅版本落后、上游已归档或长期无推送只提示。可用 `--stale-hours`、`--quiet-days` 调整阈值。上游活跃度取自 GitHub 的 `pushed_at`，不代表维护承诺。
+- **升级**：默认仅预览。先检查 `ready` 列表，再带相同的仓库范围和 `--apply` 执行。需持有更新工作流的权限。只升级当前登录用户的公开 Fork，并且仅接受与已知原版一致的 v2.4.0、v2.5.0、v2.6.0。保留上游、分支、预发布筛选、容量和草稿策略。定制时间或步骤、配置漂移、归档、权限不足、未知版本等会跳过。
+- **核验**：只提交 `.github/workflows/sync-upstream.yml`，通过原文件 SHA 防止覆盖并发修改，按提交回读一致才记为 `updated`。查询或写入异常、提交未验证返回 1。升级不主动触发同步，之后可在巡检中核对版本和最近运行。
+- 三个命令 `audit`、`upgrade`、`check-updates` 都可用 `--repos a,b` 限定、`--ignore c,d` 排除、`--only-with-workflow` 跳过未安装的 Fork，或用 `--json` 输出明细。不传仓库范围时检查该账号所有可见 Fork。公开分享报告请用 `audit --public-only`。
+
 ## 版本和配置检查
 
 每个生成的工作流头部都有 `# github-fork-autosync-version: <版本>`。CLI 版本与工作流版本使用同一常量：
@@ -233,7 +251,7 @@ python scripts/fork_autosync.py inventory --repo supdeme/example
 - **会覆盖本地改动。** 需要定制的代码请放到独立分支或仓库；Fork 的 `.github/workflows/` 会被保留，但上游对 workflow 的更新不会同步过来。
 - **旧 Release 不会自动补。** 这是“最新版可下载”方案，不是全部历史版本归档服务。
 - **历史镜像默认永久保留。** 每次发现新 Release 会新增镜像，旧镜像不会被自动删除，所以“观察到的版本集合”可能不连续；如果只想保留最近 N 个版本，需要人工或后续独立清理策略。
-- **公共仓库长期无活动后定时任务可能暂停。** GitHub 对连续 60 天无提交活动的公开仓库可能停用定时 workflow；上游恢复更新时，到 Actions 手动运行一次即可。
+- **公共仓库长期无活动后定时任务可能暂停。** GitHub 可能停用连续 60 天无活动的公开仓库的定时工作流，包括巡检本身。到 Actions 选中相应工作流，重新启用后再运行并核对结果。
 - **Fork 不能直接改成私有。** 需要私有副本时可在导入后转私有，或离开 Fork 网络后继续用脚本同步。
 - **Release 重传不等于官方签名。** 仓库会标明自动镜像；涉及法律再分发限制、独立署名或供应链证明的二进制，应额外核对上游许可证与签名策略。
 - **不会接管同 tag 的人工 Release。** 若目标仓库已有同名人工草稿或发布，请先改名或清理；格式不符的旧自动镜像先用 `migrate-release-title` 校验迁移。

@@ -1,9 +1,9 @@
 ---
 name: github-fork-autosync
-description: 把公开 GitHub 上游仓库 Fork 到请求者账号，安装每日源码快照同步与可恢复、可校验的最新 Release 镜像；适用于“把我的 Fork 配成自动跟随上游”“备份最新安装包并验证附件”“只备份不公开发布”“检查或升级现有 Fork 的同步配置”等请求。
+description: 把公开 GitHub 上游仓库 Fork 到请求者账号，安装每日源码同步和最新 Release 镜像；适用于自动跟随上游、验证安装包、只存草稿、巡检 Fork 同步失败和上游状态、检查版本或批量升级同步工作流。
 ---
 
-# GitHub Fork 自动同步 v2.6.0
+# GitHub Fork 自动同步 v2.7.0
 
 目标：让请求者账号下有一个能独立使用、每日跟随上游默认分支、并备份上游最新已发布 Release 的 Fork。
 
@@ -161,7 +161,7 @@ API 读取最近一次 workflow run/commit 时注意缓存；普通 contents API
 - 上传失败不要手工创建“已发布”空 Release；删除遗留草稿前先获得用户确认。
 - 旧版 `gh release create` 先发布后下载的流程已废弃，不要回退。
 - 如果 GitHub 页面 Run workflow 加载异常，优先用 API 核对是否真的生成 run；不要反复坐标点击或连续触发多个任务。
-- 60 天无活动可能暂停公开仓库定时任务；上游恢复更新后手动跑一次即可，不为了保活制造无意义空提交。
+- 60 天无活动可能暂停公开仓库定时任务；先检查是否需要重新启用，再手动运行验证，不为了保活制造空提交。
 
 旧版或定制版工作流生成的标题格式不匹配时，不要放宽运行时归属检查。先运行 `python scripts/fork_autosync.py migrate-release-title --repo owner/repo --tag TAG` 做 dry-run；它会验证已知旧标题、原库来源说明以及附件集合/大小/digest。确认无误后加 `--apply` 才会修改标题。
 
@@ -171,12 +171,16 @@ API 读取最近一次 workflow run/commit 时注意缓存；普通 contents API
 python scripts/fork_autosync.py scan-legacy-titles --repo owner/repo
 ```
 
-### 版本检查与升级
+### 巡检与批量升级
+
+1. `python scripts/fork_autosync.py audit --owner <账号> --public-only` 只读检查公开 Fork。报告优先列出失败、停用、超时或配置异常，并区分上游归档与长期无推送；不要把无推送说成停更。去掉 `--public-only` 可能包含私有仓库，报告不要公开。部署日常巡检见仓库 README。
+2. 需要升级时用 `python scripts/fork_autosync.py upgrade --owner <账号> --repos a,b --json` 预览。核对上游、分支、预发布、容量、草稿设置与实际授权范围。定制或无法识别的旧模板不自动覆盖。
+3. 已授权升级时，只对确认的 `ready` 仓库用相同命令加 `--apply`。只写当前用户的公开 Fork。按仓库汇报 `updated` 的提交链接和跳过原因。若为 `failed` 或 `unverified`，先读远端状态，不盲目重试。最后再巡检，区分提交验证与新版工作流实际运行结果。
 
 - `python scripts/fork_autosync.py --version` 显示 CLI/skill 版本；工作流头部 `# github-fork-autosync-version:` 使用同一常量。
 - `python scripts/fork_autosync.py check-updates --owner <账号>` 只读检查 Fork，区分 current、outdated、newer_than_cli、missing、legacy、config_drift、query_error；`--only-with-workflow`、`--ignore` 可筛选，`--verify-config` 额外校验 parent、Upstream-URL、分支、配置格式和运行版本。查不到上游资料时为 `query_error`，不能算作通过。
 - `python scripts/fork_autosync.py inventory --repo owner/repo` 只读统计自动镜像版本的附件数量、占用空间和 manifest 状态；不会删除任何 Release。
-- 巡检后仍需重新 render、检查 diff、提交；不要只改版本注释。
+- 对需要保留定制内容的工作流，单独 render、检查差异并合并，不能只改版本注释。
 
 ## 10. 授权边界
 
